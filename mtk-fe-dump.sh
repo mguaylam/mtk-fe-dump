@@ -3,7 +3,8 @@
 # during the MT7981/MT7986 silent RX hang (openwrt/openwrt#26976).
 # https://github.com/mguaylam/mtk-fe-dump
 #
-#   mtk-fe-dump.sh install          download the module for this OpenWrt release,
+#   mtk-fe-dump.sh install [--auto-reboot]
+#                                   download the module for this OpenWrt release,
 #                                   load it at every boot, start the watcher
 #   mtk-fe-dump.sh capture          capture the state now (during a hang, before rebooting)
 #   mtk-fe-dump.sh capture --reset  same, then try the driver's FE reset and
@@ -11,24 +12,46 @@
 #   mtk-fe-dump.sh status
 #   mtk-fe-dump.sh uninstall
 #
-# The watcher only captures: when eth0 has received nothing for 30 s while
-# still sending, it saves one capture, then waits for RX to come back. It
-# never resets or reboots anything.
+# The watcher captures when eth0 has received nothing for 30 s while still
+# sending. With --auto-reboot, it then tries the driver's FE reset and
+# reboots if wired RX doesn't come back; this also needs the switch CPU
+# port's pause counter (ethtool) to be rising, the hang's signature.
 
 REPO=mguaylam/mtk-fe-dump
 TAG=@TAG@                       # set by the release workflow
 DIR=/root/mtk-fe-dump
 KO=$DIR/mtk_fe_dump.ko
 SELF=$DIR/mtk-fe-dump.sh
+CONF=$DIR/config
 CAPTURES=$DIR/captures
 KEEP=5                          # captures kept
 DBG=/sys/kernel/debug/mtk_fe_dump
+FE_RESET=$DBG/reset
 INIT=/etc/init.d/mtk-fe-dump
 NET=/sys/class/net/eth0
 ISSUE=https://github.com/openwrt/openwrt/issues/26976
 
+INTERVAL=5                      # seconds between two watcher samples
+THRESHOLD=6                     # frozen samples before acting (30 s)
+RESET_WAIT=30                   # seconds for RX to come back after a reset
+RESET_GAP=600                   # no second reset attempt within 10 min
+MAX_REBOOTS=3                   # per 24 h; beyond that, capture only
+DEADMAN=180                     # forced reboot if the sequence hangs that long
+
+# Test mode (tests/test-watch.sh): fake counters, simulated reset and reboot.
+if [ -n "$MTKFD_TEST" ]; then
+	NET=$MTKFD_TEST/eth0
+	DIR=$MTKFD_TEST/state
+	CONF=$DIR/config
+	CAPTURES=$DIR/captures
+	FE_RESET=$MTKFD_TEST/fe-reset
+	INTERVAL=1
+	RESET_WAIT=${MTKFD_RESET_WAIT:-6}
+	DEADMAN=${MTKFD_DEADMAN:-40}
+fi
+
 say() { echo "mtk-fe-dump: $*"; }
-log() { logger -t mtk-fe-dump "$*"; say "$*"; }
+log() { logger -t mtk-fe-dump "$*"; say "$*"; [ -d "$DIR" ] && echo "$(date '+%F %T') $*" >> "$DIR/history.log"; }
 die() { logger -t mtk-fe-dump "$*"; say "$*" >&2; exit 1; }
 
 fetch() {
@@ -56,8 +79,11 @@ load() {
 		die "the module doesn't load on this kernel ($(uname -r)); after a firmware upgrade, run: $SELF install"
 }
 
+auto_reboot() { grep -qs '^auto_reboot=1$' "$CONF"; }
+
 do_install() {
-	local ver base tmp
+	local ver base tmp auto=0
+	[ "$1" = --auto-reboot ] && auto=1
 	check_device
 	ver=$DISTRIB_RELEASE
 	[ "$TAG" != "@TAG@" ] || die "use the script attached to a release: https://github.com/$REPO/releases"
@@ -70,6 +96,7 @@ do_install() {
 	(cd "$tmp" && grep " mtk_fe_dump-$ver.ko\$" SHA256SUMS | sha256sum -c -s) || die "checksum mismatch"
 
 	mkdir -p "$DIR" "$CAPTURES"
+	[ -x "$INIT" ] && "$INIT" stop
 	if [ -d "$DBG" ]; then
 		rmmod mtk_fe_dump || die "cannot unload the module currently loaded"
 	fi
@@ -77,11 +104,12 @@ do_install() {
 	[ "$(readlink -f "$0")" = "$SELF" ] || cp "$0" "$SELF"
 	chmod 755 "$SELF"
 	rm -rf "$tmp"
+	echo "auto_reboot=$auto" > "$CONF"
 	load
 
 	cat > "$INIT" <<EOF
 #!/bin/sh /etc/rc.common
-# mtk_fe_dump: load the module and watch for the RX hang (capture only).
+# mtk_fe_dump: load the module and watch for the RX hang.
 START=99
 USE_PROCD=1
 start_service() {
@@ -96,8 +124,11 @@ EOF
 	grep -qxF "$DIR/" /etc/sysupgrade.conf 2>/dev/null || echo "$DIR/" >> /etc/sysupgrade.conf
 	grep -qxF "$INIT" /etc/sysupgrade.conf || echo "$INIT" >> /etc/sysupgrade.conf
 	"$INIT" enable
-	"$INIT" restart
+	"$INIT" start
 	say "installed $TAG for OpenWrt $ver"
+	if [ "$auto" = 1 ] && [ "$(pauses)" = -1 ]; then
+		say "WARNING: --auto-reboot needs ethtool (apk add ethtool, or opkg install ethtool); until then the watcher only captures"
+	fi
 	do_status
 }
 
@@ -106,7 +137,7 @@ do_uninstall() {
 	rm -f "$INIT"
 	[ -d "$DBG" ] && rmmod mtk_fe_dump
 	sed -i "\\#^$DIR/\$#d; \\#^$INIT\$#d" /etc/sysupgrade.conf
-	rm -f "$KO" "$SELF"
+	rm -f "$KO" "$SELF" "$CONF"
 	if [ -n "$(ls -A "$CAPTURES" 2>/dev/null)" ]; then
 		say "uninstalled; captures kept in $CAPTURES"
 	else
@@ -125,11 +156,28 @@ do_status() {
 		say "module not loaded"
 	fi
 	if pgrep -f "$SELF watch" >/dev/null 2>&1; then say "watcher running"; else say "watcher not running"; fi
+	if auto_reboot; then
+		say "auto-reboot on (pause counter: $([ "$(pauses)" = -1 ] && echo 'missing, install ethtool' || echo ok))"
+	else
+		say "auto-reboot off (capture only)"
+	fi
 	say "$(ls "$CAPTURES"/*.tar.gz 2>/dev/null | wc -l) capture(s) in $CAPTURES"
 }
 
 rx() { cat "$NET/statistics/rx_packets" 2>/dev/null; }
 tx() { cat "$NET/statistics/tx_packets" 2>/dev/null; }
+
+# Pause frames the switch CPU port (p05/p06 on MT7531) received from the
+# SoC: 0 in normal operation, rising during the hang. -1 if unavailable.
+pauses() {
+	if [ -n "$MTKFD_TEST" ]; then
+		cat "$MTKFD_TEST/pauses"
+		return
+	fi
+	command -v ethtool >/dev/null 2>&1 || { echo -1; return; }
+	ethtool -S eth0 2>/dev/null |
+		awk '/p0[56]_RxPause:/ {s += $2; f = 1} END {print f ? s : -1}'
+}
 
 snap() {
 	cat "$DBG/state" > "$1/state-$2.txt"
@@ -141,25 +189,40 @@ snap() {
 	fi
 }
 
+# Number of lines of $1 (timestamps) less than $2 seconds old.
+recent() {
+	local limit n=0 t
+	limit=$(($(date +%s) - $2))
+	[ -f "$DIR/$1" ] || { echo 0; return; }
+	while read -r t; do
+		[ "$t" -ge "$limit" ] 2>/dev/null && n=$((n + 1))
+	done < "$DIR/$1"
+	echo "$n"
+}
+
+# Ask the driver for an FE reset; 0 if eth0 RX came back.
 try_reset() {
 	local d=$1 rx0 t=0 back=
 	rx0=$(rx)
+	date +%s >> "$DIR/resets"
 	log "requesting the driver's FE reset"
-	if ! echo 1 > "$DBG/reset" 2>/dev/null; then
+	if ! echo 1 > "$FE_RESET" 2>/dev/null; then
 		echo "reset refused (see dmesg)" > "$d/reset.txt"
-		return
+		log "reset refused (see dmesg)"
+		return 1
 	fi
-	while [ "$t" -lt 30 ]; do
+	while [ "$t" -lt "$RESET_WAIT" ]; do
 		sleep 2; t=$((t + 2))
 		[ "$(rx)" != "$rx0" ] && { back=1; break; }
 	done
 	if [ -n "$back" ]; then
 		echo "eth0 RX came back $t s after the reset" > "$d/reset.txt"
 	else
-		echo "eth0 RX still frozen 30 s after the reset" > "$d/reset.txt"
+		echo "eth0 RX still frozen $RESET_WAIT s after the reset" > "$d/reset.txt"
 	fi
 	log "$(cat "$d/reset.txt")"
 	snap "$d" after-reset
+	[ -n "$back" ]
 }
 
 # Hint from the two snapshots; see "Reading the result" in the README.
@@ -180,12 +243,14 @@ verdict() {
 	fi
 }
 
-do_capture() {
-	local reset=$1 ts d
-	load
+# Capture into $CAPTURES/mtk-fe-<date>.tar.gz. $1=1 also tries the FE
+# reset; the return code is then 0 if RX came back. Prints the archive.
+capture() {
+	local reset=$1 ts d rc=1
 	ts=$(date +%Y%m%d-%H%M%S)
 	d=$CAPTURES/$ts
 	mkdir -p "$d"
+	[ -n "$MTKFD_TEST_BLOCK" ] && sleep 3600   # test of the deadman
 	{ cat /etc/openwrt_release; uname -a; uptime; } > "$d/system.txt"
 	snap "$d" 1
 	sleep 5
@@ -193,46 +258,131 @@ do_capture() {
 	# Only the wired network lines: no MAC or IP addresses from elsewhere.
 	dmesg | grep -iE 'mtk|eth[0-9]|15100000|mt753|dsa|lan[0-9]|wan|link is|timed out|reset' |
 		grep -viE '([0-9a-f]{2}:){5}[0-9a-f]{2}' > "$d/dmesg.txt"
-	[ "$reset" = 1 ] && try_reset "$d"
+	if [ "$reset" = 1 ] && try_reset "$d" >&2; then rc=0; fi
 	verdict "$d" > "$d/hint.txt"
 	tar -C "$CAPTURES" -czf "$CAPTURES/mtk-fe-$ts.tar.gz" "$ts" && rm -rf "$d"
 	ls -1 "$CAPTURES"/mtk-fe-*.tar.gz 2>/dev/null | sort -r | tail -n +$((KEEP + 1)) | xargs -r rm -f
-	say "hint: $(tar -xzOf "$CAPTURES/mtk-fe-$ts.tar.gz" "$ts/hint.txt")"
-	say "saved $CAPTURES/mtk-fe-$ts.tar.gz"
+	echo "$CAPTURES/mtk-fe-$ts.tar.gz"
+	return $rc
+}
+
+do_capture() {
+	local f
+	load
+	mkdir -p "$CAPTURES"
+	f=$(capture "$([ "$1" = --reset ] && echo 1)")
+	say "hint: $(tar -xzOf "$f" "$(basename "$f" .tar.gz | sed 's/^mtk-fe-//')/hint.txt")"
+	say "saved $f"
 	say "please attach it to $ISSUE"
 }
 
+reboot_now() {
+	sync
+	if [ -n "$MTKFD_TEST" ]; then
+		log "TEST: simulated reboot"
+		kill -TERM $$ 2>/dev/null
+		exit 0
+	fi
+	reboot
+	sleep 90
+	reboot -f
+}
+
+# Reboot anyway if what follows (capture, reset) hangs.
+arm_deadman() {
+	(
+		sleep "$DEADMAN"
+		date +%s >> "$DIR/reboots"
+		log "the hang handling has been stuck for $DEADMAN s: forced reboot"
+		reboot_now
+	) &
+	DEADMAN_PID=$!
+}
+
+disarm_deadman() {
+	[ -n "$DEADMAN_PID" ] && kill "$DEADMAN_PID" 2>/dev/null
+	DEADMAN_PID=
+}
+
+handle_hang() {
+	local auto=$1 f rx_frozen may_reboot=
+	if [ "$auto" != 1 ]; then
+		log "eth0 has received nothing for $((THRESHOLD * INTERVAL)) s while still sending: capturing"
+		f=$(capture 0)
+		log "saved $f"
+		return
+	fi
+	[ "$(recent reboots 86400)" -lt "$MAX_REBOOTS" ] && may_reboot=1
+	log "RX hang: eth0 has received nothing for $((THRESHOLD * INTERVAL)) s while the switch CPU port gets pause frames; capturing"
+	[ -n "$may_reboot" ] && arm_deadman
+	if [ "$(recent resets "$RESET_GAP")" -gt 0 ]; then
+		log "reset already tried less than $RESET_GAP s ago: not trying again"
+		f=$(capture 0)
+	elif f=$(capture 1); then
+		disarm_deadman
+		log "RX hang cleared by the FE reset, no reboot; capture: $f"
+		return
+	fi
+	if [ -z "$may_reboot" ]; then
+		log "already $MAX_REBOOTS reboots in 24 h: NOT rebooting; capture: $f"
+		rx_frozen=$(rx)
+		while [ "$(rx)" = "$rx_frozen" ]; do sleep 30; done
+		log "eth0 is receiving again without a reboot"
+		return
+	fi
+	disarm_deadman
+	date +%s >> "$DIR/reboots"
+	echo "$f" > "$DIR/last"
+	log "rebooting; capture: $f"
+	reboot_now
+}
+
 do_watch() {
-	local n=0 rx0 tx0 r t
-	rx0=$(rx); tx0=$(tx)
-	while sleep 5; do
-		r=$(rx); t=$(tx)
+	local auto=0 n=0 rx0 tx0 pa0 r t p
+	mkdir -p "$CAPTURES"
+	if [ -f "$DIR/last" ]; then
+		log "rebooted after an RX hang; capture: $(cat "$DIR/last")"
+		rm -f "$DIR/last"
+	fi
+	if auto_reboot; then
+		if [ "$(pauses)" = -1 ]; then
+			log "auto-reboot needs ethtool and the switch CPU port's pause counter: capture only"
+		else
+			auto=1
+		fi
+	fi
+	log "watching eth0 ($([ "$auto" = 1 ] && echo 'auto-reboot' || echo 'capture only'))"
+	rx0=$(rx); tx0=$(tx); pa0=$(pauses)
+	while sleep "$INTERVAL"; do
+		r=$(rx); t=$(tx); p=$(pauses)
 		if [ "$r" != "$rx0" ] || [ "$(cat "$NET/carrier" 2>/dev/null)" != 1 ]; then
-			n=0; rx0=$r; tx0=$t
+			n=0; rx0=$r; tx0=$t; pa0=$p
 			continue
 		fi
 		n=$((n + 1))
-		[ "$n" -lt 6 ] && continue
-		if [ "$t" -le "$tx0" ]; then
-			# Nothing sent either: an idle link, not the hang.
-			n=0; tx0=$t
+		[ "$n" -lt "$THRESHOLD" ] && continue
+		# Not the hang if nothing is sent either (an idle link), or, for a
+		# reboot, if the switch isn't being paused.
+		if [ "$t" -le "$tx0" ] || { [ "$auto" = 1 ] && [ "$p" -le "$pa0" ]; }; then
+			n=0; rx0=$r; tx0=$t; pa0=$p
 			continue
 		fi
-		log "eth0 has received nothing for 30 s while still sending: capturing"
-		do_capture 0 2>&1 | logger -t mtk-fe-dump
-		# One capture per hang: rearm once RX moves again.
-		while [ "$(rx)" = "$r" ]; do sleep 30; done
-		log "eth0 is receiving again"
-		n=0; rx0=$(rx); tx0=$(tx)
+		handle_hang "$auto"
+		if [ "$auto" != 1 ]; then
+			# One capture per hang: rearm once RX moves again.
+			while [ "$(rx)" = "$r" ]; do sleep 30; done
+			log "eth0 is receiving again"
+		fi
+		n=0; rx0=$(rx); tx0=$(tx); pa0=$(pauses)
 	done
 }
 
 case "$1" in
-	install)   do_install ;;
+	install)   do_install "$2" ;;
 	uninstall) do_uninstall ;;
 	status)    do_status ;;
-	capture)   do_capture "$([ "$2" = --reset ] && echo 1)" ;;
+	capture)   do_capture "$2" ;;
 	load)      load ;;
-	watch)     load && do_watch ;;
-	*)         sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 1 ;;
+	watch)     [ -n "$MTKFD_TEST" ] || load; do_watch ;;
+	*)         sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac
