@@ -157,6 +157,9 @@ check "deadman fired" 'wait_for "forced reboot" 70'
 check "reboot" 'wait_for "TEST: simulated reboot" 10'
 check "watcher stopped" 'sleep 2; ! alive'
 stop
+# The blocked capture outlives the watcher the deadman stopped: end it
+# before its sleep, or it would carry on once the sleep is gone.
+for p in $(pgrep -f "$S watch"); do kill "$p" 2>/dev/null; done
 for p in $(pgrep -f "sleep 3600"); do kill "$p" 2>/dev/null; done
 
 scenario "11. auto-reboot without a pause counter: capture only"
