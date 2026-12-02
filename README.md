@@ -18,7 +18,8 @@ Apart from `reset`, the module never writes to the hardware or to the driver. It
 
 ## Compatibility and safety
 
-- It is built for **OpenWrt 25.12.5** (r33051-f5dae5ece4, mediatek/filogic, kernel 6.12.94). The prebuilt module is in the [releases](../../releases). The kernel refuses it on any other kernel version (vermagic).
+- It is built for **OpenWrt 25.12.5** (r33051-f5dae5ece4, mediatek/filogic, kernel 6.12.94). The kernel refuses it on any other kernel version (vermagic).
+- The module in the [releases](../../releases) is built by GitHub Actions ([`build.yml`](.github/workflows/build.yml)) with the official OpenWrt SDK, after checking that SDK's signature against the OpenWrt Build System key ([`keys/`](keys), fingerprint `8A8B C12F 46B8 36C0 F9CD B36F 1D53 D187 7742 E911`). Each release carries a build provenance attestation, which you can check with `gh attestation verify mtk_fe_dump.ko -R mguaylam/mtk-fe-dump`.
 - It refuses to load unless the frame engine is an MT7981 or MT7986.
 - The driver struct offsets come from the DWARF of that release's official `kernel-debug.tar.zst`. They are checked on every access against pointers that must match (`eth->dev`, `netdev[]`, `mac[]`, `rx_napi.dev`, the RX ring's CPU index register). If a check fails, `state` and `reset` refuse.
 - Before `reset` queues anything, it also checks that the work and NAPI callbacks are `mtk_pending_work` and `mtk_napi_rx`. It does this by comparing their distance from `kfree`, which KASLR doesn't change.
