@@ -1,10 +1,53 @@
 # mtk_fe_dump
 
-Kernel module that snapshots the MediaTek MT7981/MT7986 Ethernet frame engine, written to debug the silent RX hang in [openwrt/openwrt#26976](https://github.com/openwrt/openwrt/issues/26976). In that hang, every wired port stops receiving while TX keeps going. Nothing shows up in the logs and only a reboot helps.
+Kernel module and helper script that snapshot the MediaTek MT7981/MT7986 Ethernet frame engine, to debug the silent RX hang in [openwrt/openwrt#26976](https://github.com/openwrt/openwrt/issues/26976). In that hang, every wired port stops receiving while TX keeps going. Nothing shows up in the logs and only a reboot helps.
 
 Read during a hang, its output tells whether the RX DMA stopped in hardware or whether the driver stopped servicing it.
 
-## What it exposes
+## Quick start
+
+On the router (OpenWrt 24.10 or 25.12, mediatek/filogic), over SSH:
+
+```sh
+curl -fsSLo /tmp/mtk-fe-dump.sh https://github.com/mguaylam/mtk-fe-dump/releases/latest/download/mtk-fe-dump.sh
+sh /tmp/mtk-fe-dump.sh install
+```
+
+`curl` is needed (`apk add curl` on 25.12, `opkg install curl` on 24.10): the built-in `wget` can time out on GitHub downloads.
+
+This downloads the module built for your OpenWrt release, checks its checksum, loads it at every boot, and keeps it across firmware upgrades. It also starts a watcher. When eth0 has received nothing for 30 s while still sending, the watcher saves a capture on its own, in case you reboot before thinking of it. The watcher only captures: it never resets or reboots anything.
+
+**When the hang happens**, before rebooting, connect over Wi-Fi and run:
+
+```sh
+/root/mtk-fe-dump/mtk-fe-dump.sh capture --reset
+```
+
+It takes two snapshots 5 s apart, then asks the driver to reset the frame engine and records whether wired RX comes back. If it does, you might not even need to reboot. Without `--reset`, it only captures.
+
+Every capture is saved as a `.tar.gz` in `/root/mtk-fe-dump/captures/`, which survives a reboot. Please attach it to the issue and say whether the reset brought the network back. Each capture also includes a one-line hint (see [Reading the result](#reading-the-result)).
+
+Other commands: `status`, and `uninstall` (keeps the captures).
+
+### Privacy
+
+A capture holds frame engine registers, driver state, `/proc/interrupts`, `/proc/net/dev` (interface names and counters), `ethtool -S` counters, and the wired-network lines of `dmesg` with any line containing a MAC address left out. It contains no logs, IP addresses or configuration. Kernel pointers do appear in it; they change at every boot. You can unpack it and check before posting.
+
+## Compatibility
+
+- **OpenWrt releases** 24.10.0 to 24.10.8 and 25.12.0 to 25.12.6, target mediatek/filogic. The [release](../../releases/latest) lists them. The kernel refuses a module built for another release (vermagic).
+- **Chips** MT7981 and MT7986. The module refuses to load on anything else.
+- Tested on a GL.iNet GL-MT6000 (MT7986) running 25.12.5. On that router, with no hang, a reset brought the LAN back in about 1 s and the PPPoE WAN in about 8 s, with no kernel warning.
+
+## How it is built, and why it is safe
+
+- **Built by GitHub Actions.** The modules are built by [`build.yml`](.github/workflows/build.yml) with the official SDK of each OpenWrt release. Before that, the workflow checks the SDK's signature against the OpenWrt Build System key ([`keys/`](keys), fingerprint `8A8B C12F 46B8 36C0 F9CD B36F 1D53 D187 7742 E911`). Each release carries a build provenance attestation: `gh attestation verify <file> -R mguaylam/mtk-fe-dump`.
+- **Struct offsets.** [`tools/gen-layout.sh`](tools/gen-layout.sh) takes them, with each field's size, from the DWARF of that release's official `kernel-debug.tar.zst`. A field that is missing or has a different size fails the build for that release.
+- **Register map.** The module reads it at run time from the driver (`eth->soc->reg_map`), so it always matches the running kernel.
+- **Run-time checks.** Before using anything driver-specific, the module checks pointers that must match: `eth->dev`, `netdev[]`, `mac[]`, `eth->soc` against the device's match data, `rx_napi.dev`, and the RX ring's CPU index register against the register map. If any check fails, `state` and `reset` refuse, and `regs` only dumps the fixed FE, GDM and GMAC blocks.
+- **Reset.** Before queueing anything, `reset` also checks that the work and NAPI callbacks are `mtk_pending_work` and `mtk_napi_rx`, by their distance from `kfree`. KASLR doesn't change that distance.
+
+## What the module exposes
 
 In `/sys/kernel/debug/mtk_fe_dump/`:
 
@@ -16,63 +59,27 @@ In `/sys/kernel/debug/mtk_fe_dump/`:
 
 Apart from `reset`, the module never writes to the hardware or to the driver. It does nothing until one of the files is accessed.
 
-## Compatibility and safety
-
-- It is built for **OpenWrt 25.12.5** (r33051-f5dae5ece4, mediatek/filogic, kernel 6.12.94). The kernel refuses it on any other kernel version (vermagic).
-- The module in the [releases](../../releases) is built by GitHub Actions ([`build.yml`](.github/workflows/build.yml)) with the official OpenWrt SDK, after checking that SDK's signature against the OpenWrt Build System key ([`keys/`](keys), fingerprint `8A8B C12F 46B8 36C0 F9CD B36F 1D53 D187 7742 E911`). Each release carries a build provenance attestation, which you can check with `gh attestation verify mtk_fe_dump.ko -R mguaylam/mtk-fe-dump`.
-- It refuses to load unless the frame engine is an MT7981 or MT7986.
-- The driver struct offsets come from the DWARF of that release's official `kernel-debug.tar.zst`. They are checked on every access against pointers that must match (`eth->dev`, `netdev[]`, `mac[]`, `rx_napi.dev`, the RX ring's CPU index register). If a check fails, `state` and `reset` refuse.
-- Before `reset` queues anything, it also checks that the work and NAPI callbacks are `mtk_pending_work` and `mtk_napi_rx`. It does this by comparing their distance from `kfree`, which KASLR doesn't change.
-- Tested on a GL.iNet GL-MT6000 (MT7986). On that router, with light traffic and no hang, a reset brought the LAN back in about 1 s and the PPPoE WAN in about 8 s, with no kernel warning.
-
-## Using it during a hang
-
-Load it any time before (it is idle until read):
-
-```sh
-insmod /root/mtk_fe_dump.ko
-```
-
-When the hang happens, before rebooting (`/root` survives the reboot, `/tmp` doesn't):
-
-```sh
-cd /sys/kernel/debug/mtk_fe_dump
-cat state regs > /root/fe-1.txt; cat /proc/interrupts > /root/irq-1.txt
-sleep 5
-cat state regs > /root/fe-2.txt; cat /proc/interrupts > /root/irq-2.txt
-ethtool -S eth0 > /root/ethtool-eth0.txt   # if ethtool is installed
-```
-
-Then, optionally, try the driver's reset to see whether it recovers without a reboot:
-
-```sh
-echo 1 > reset
-sleep 15        # does wired RX come back?
-cat state regs > /root/fe-after-reset.txt; dmesg > /root/dmesg.txt
-```
-
-Please attach the files to the issue, and say whether the reset brought the network back.
-
 ## Reading the result
 
 | | Driver stopped servicing RX (e.g. lost NAPI wakeup) | RX DMA stopped in hardware |
 |---|---|---|
-| `rx_napi` | `SCHED` set, thread sleeping (`S`) | not scheduled |
-| `PDMA irq_mask` bit 30 | 0 (masked, waiting for NAPI) | 1 |
+| `rx_napi` in `state` | `SCHED` set, thread sleeping (`S`) | not scheduled |
+| `PDMA irq_status/irq_mask` in `regs` | `mask=0` (masked, waiting for NAPI) | `mask=1` |
 | `done=` in `rx_ring[0]` | close to `dma_size` (ring full) | 0, `drx` not moving |
 | Where to look next | | `PSE iq/oq_sta`, `cdm/gdm_fsm`, `ADMA rx_dbg0/1`, `FE int_status` |
 
-Comparing `fe-1.txt` and `fe-2.txt` shows which indexes and state machines still move.
+Comparing the two snapshots shows which indexes and state machines still move.
 
-## Building
+## Building it yourself
 
 ```sh
-# SDK from https://downloads.openwrt.org/releases/25.12.5/targets/mediatek/filogic/
-tar xf openwrt-sdk-25.12.5-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-./build.sh openwrt-sdk-25.12.5-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64
+# Both from https://downloads.openwrt.org/releases/<version>/targets/mediatek/filogic/
+tar xf openwrt-sdk-<version>-mediatek-filogic_*.tar.zst
+mkdir kdbg && tar -C kdbg -xf kernel-debug.tar.zst
+./build.sh openwrt-sdk-<version>-mediatek-filogic_* kdbg/debug/vmlinux
 ```
 
-For another release, the offsets at the top of `mtk_fe_dump.c` must be checked again, with `gdb -batch -ex 'ptype /o struct mtk_eth' vmlinux` on that release's `kernel-debug.tar.zst`. The `kfree` distances must be re-measured too (`readelf -s vmlinux`).
+You need `gdb` with aarch64 support (`gdb-multiarch` on Debian/Ubuntu).
 
 ## License
 
