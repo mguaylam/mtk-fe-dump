@@ -160,7 +160,13 @@ kf=$(sym kfree) || fail=1
 for f in mtk_napi_rx mtk_pending_work; do
 	a=$(sym "$f") || { fail=1; continue; }
 	name=$(echo "DELTA_$f" | sed 's/mtk_//' | tr a-z A-Z)
-	printf '#define %-22s 0x%x\n' "$name" $((0x$a - 0x$kf))
+	# Kernel addresses share their top bits; keep the low 40 so that the
+	# subtraction fits shells with signed 64-bit arithmetic (dash).
+	d=$((0x$(echo "$a" | cut -c7-) - 0x$(echo "$kf" | cut -c7-)))
+	if [ "$d" = 0 ] || [ "$(echo "$a" | cut -c1-6)" != "$(echo "$kf" | cut -c1-6)" ]; then
+		echo "gen-layout: bad distance from kfree to $f" >&2; fail=1; continue
+	fi
+	printf '#define %-22s 0x%x\n' "$name" "$d"
 done
 if [ "$fail" != 0 ]; then
 	echo "gen-layout: gdb said:" >&2
