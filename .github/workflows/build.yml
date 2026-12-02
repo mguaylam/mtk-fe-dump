@@ -103,7 +103,8 @@ jobs:
       - name: Prepare the release files
         run: |
           set -eu
-          sed "s/@TAG@/$GITHUB_REF_NAME/" mtk-fe-dump.sh > dist/mtk-fe-dump.sh
+          sed "s/^TAG=@TAG@/TAG=$GITHUB_REF_NAME/" mtk-fe-dump.sh > dist/mtk-fe-dump.sh
+          grep -q "^TAG=$GITHUB_REF_NAME " dist/mtk-fe-dump.sh
           rm dist/layout-*.h
           cd dist
           sha256sum mtk-fe-dump.sh mtk_fe_dump-*.ko > SHA256SUMS
