@@ -125,6 +125,7 @@ EOF
 	grep -qxF "$INIT" /etc/sysupgrade.conf || echo "$INIT" >> /etc/sysupgrade.conf
 	"$INIT" enable
 	"$INIT" start
+	sleep 2
 	say "installed $TAG for OpenWrt $ver"
 	if [ "$auto" = 1 ] && [ "$(pauses)" = -1 ]; then
 		say "WARNING: --auto-reboot needs ethtool (apk add ethtool, or opkg install ethtool); until then the watcher only captures"
