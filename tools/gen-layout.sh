@@ -155,4 +155,8 @@ for f in mtk_napi_rx mtk_pending_work; do
 	name=$(echo "DELTA_$f" | sed 's/mtk_//' | tr a-z A-Z)
 	printf '#define %-22s 0x%x\n' "$name" $((0x$a - 0x$kf))
 done
+if [ "$fail" != 0 ]; then
+	echo "gen-layout: gdb said:" >&2
+	grep -v '^@' "$OUT" | sort | uniq -c | sort -rn | head -5 >&2
+fi
 exit $fail
