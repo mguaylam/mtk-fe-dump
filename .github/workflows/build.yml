@@ -10,16 +10,82 @@ permissions:
   contents: read
 
 env:
-  RELEASE: 25.12.5
   TARGET: mediatek/filogic
-  SDK: openwrt-sdk-25.12.5-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64
-  # "OpenWrt Build System (Nitrokey3)", which signs the 25.12 release files.
-  # Same fingerprint in github.com/openwrt/keyring (gpg/0x1D53D1877742E911.asc)
-  # and on https://openwrt.org/docs/guide-user/security/signatures
+  # "OpenWrt Build System (Nitrokey3)", which signs the 24.10 and 25.12
+  # release files. Same fingerprint in github.com/openwrt/keyring
+  # (gpg/0x1D53D1877742E911.asc) and on
+  # https://openwrt.org/docs/guide-user/security/signatures
   OPENWRT_KEY_FPR: 8A8BC12F46B836C0F9CDB36F1D53D1877742E911
 
 jobs:
   build:
+    name: OpenWrt ${{ matrix.openwrt }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        openwrt:
+          - 24.10.0
+          - 24.10.1
+          - 24.10.2
+          - 24.10.3
+          - 24.10.4
+          - 24.10.5
+          - 24.10.6
+          - 24.10.7
+          - 24.10.8
+          - 25.12.0
+          - 25.12.1
+          - 25.12.2
+          - 25.12.3
+          - 25.12.4
+          - 25.12.5
+          - 25.12.6
+    env:
+      OPENWRT: ${{ matrix.openwrt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install gdb
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gdb-multiarch
+
+      - name: Download the SDK and kernel symbols, verify the signature
+        run: |
+          set -eu
+          base="https://downloads.openwrt.org/releases/$OPENWRT/targets/$TARGET"
+          curl -fsSLO "$base/sha256sums"
+          curl -fsSLO "$base/sha256sums.asc"
+          key=keys/openwrt-build-system-nitrokey3.asc
+          fpr=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/ {print $10; exit}')
+          test "$fpr" = "$OPENWRT_KEY_FPR"
+          gpg --dearmor < "$key" > openwrt.gpg
+          gpgv --keyring ./openwrt.gpg sha256sums.asc sha256sums
+          sdk=$(grep -o 'openwrt-sdk-[^ ]*\.tar\.zst$' sha256sums)
+          test "$(echo "$sdk" | wc -l)" = 1
+          for f in "$sdk" kernel-debug.tar.zst; do
+            curl -fsSLO "$base/$f"
+            grep " \*$f\$" sha256sums | sed 's/ \*/  /' | sha256sum -c -
+          done
+          mkdir sdk kdbg
+          tar -C sdk --strip-components=1 -xf "$sdk"
+          tar -C kdbg -xf kernel-debug.tar.zst
+
+      - name: Build
+        run: |
+          ./build.sh sdk kdbg/debug/vmlinux
+          mkdir out
+          cp mtk_fe_dump.ko "out/mtk_fe_dump-$OPENWRT.ko"
+          cp layout.h "out/layout-$OPENWRT.h"
+          sha256sum out/*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: module-${{ matrix.openwrt }}
+          path: out/
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
       contents: write       # create the release
@@ -28,57 +94,49 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download the OpenWrt SDK and verify its signature
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: module-*
+          merge-multiple: true
+          path: dist
+
+      - name: Prepare the release files
         run: |
           set -eu
-          base="https://downloads.openwrt.org/releases/$RELEASE/targets/$TARGET"
-          curl -fsSLO "$base/sha256sums"
-          curl -fsSLO "$base/sha256sums.asc"
-          curl -fsSLO "$base/$SDK.tar.zst"
-          key=keys/openwrt-build-system-nitrokey3.asc
-          fpr=$(gpg --show-keys --with-colons "$key" | awk -F: '/^fpr:/ {print $10; exit}')
-          test "$fpr" = "$OPENWRT_KEY_FPR"
-          gpg --dearmor < "$key" > openwrt.gpg
-          gpgv --keyring ./openwrt.gpg sha256sums.asc sha256sums
-          grep " \*$SDK.tar.zst\$" sha256sums | sed 's/ \*/  /' | sha256sum -c -
-          tar -xf "$SDK.tar.zst"
-
-      - name: Build
-        run: |
-          ./build.sh "$SDK"
-          sha256sum mtk_fe_dump.ko | tee mtk_fe_dump.ko.sha256
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mtk_fe_dump-${{ github.sha }}
-          path: |
-            mtk_fe_dump.ko
-            mtk_fe_dump.ko.sha256
+          sed "s/@TAG@/$GITHUB_REF_NAME/" mtk-fe-dump.sh > dist/mtk-fe-dump.sh
+          rm dist/layout-*.h
+          cd dist
+          sha256sum mtk-fe-dump.sh mtk_fe_dump-*.ko > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Attest build provenance
-        if: startsWith(github.ref, 'refs/tags/')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: mtk_fe_dump.ko
+          subject-path: |
+            dist/mtk-fe-dump.sh
+            dist/mtk_fe_dump-*.ko
 
       - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sum=$(cut -d' ' -f1 mtk_fe_dump.ko.sha256)
+          set -eu
+          versions=$(ls dist/mtk_fe_dump-*.ko | sed 's/.*mtk_fe_dump-\(.*\)\.ko/\1/' | sort -V | tr '\n' ' ')
           cat > notes.md <<NOTES
-          Built by GitHub Actions from commit ${GITHUB_SHA}, with the official OpenWrt ${RELEASE} SDK (${TARGET}, kernel 6.12.94), whose signature was checked against the OpenWrt Build System key. Loads only on MT7981/MT7986 running OpenWrt ${RELEASE}.
+          Built by GitHub Actions from commit ${GITHUB_SHA}, with the official OpenWrt SDK of each release ($TARGET). Each SDK's signature was checked against the OpenWrt Build System key.
+
+          OpenWrt releases: ${versions}
+
+          On the router:
 
           \`\`\`sh
-          curl -fL -o /root/mtk_fe_dump.ko https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/mtk_fe_dump.ko
-          sha256sum /root/mtk_fe_dump.ko   # ${sum}
-          insmod /root/mtk_fe_dump.ko
+          curl -fsSLo /tmp/mtk-fe-dump.sh https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/mtk-fe-dump.sh
+          sh /tmp/mtk-fe-dump.sh install
           \`\`\`
 
-          To check that this file was built by this workflow: \`gh attestation verify mtk_fe_dump.ko -R ${GITHUB_REPOSITORY}\`
-
-          See the README for what to run during a hang.
+          To check that a file was built by this workflow: \`gh attestation verify <file> -R ${GITHUB_REPOSITORY}\`
           NOTES
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME — OpenWrt $RELEASE" \
-            --notes-file notes.md mtk_fe_dump.ko mtk_fe_dump.ko.sha256
+          pre=
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" $pre --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md dist/mtk-fe-dump.sh dist/mtk_fe_dump-*.ko dist/SHA256SUMS
