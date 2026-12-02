@@ -15,7 +15,28 @@ sh /tmp/mtk-fe-dump.sh install
 
 `curl` is needed (`apk add curl` on 25.12, `opkg install curl` on 24.10): the built-in `wget` can time out on GitHub downloads.
 
-This downloads the module built for your OpenWrt release, checks its checksum, loads it at every boot, and keeps it across firmware upgrades. It also starts a watcher. When eth0 has received nothing for 30 s while still sending, the watcher saves a capture on its own, in case you reboot before thinking of it. The watcher only captures: it never resets or reboots anything.
+This downloads the module built for your OpenWrt release, checks its checksum, loads it at every boot, and keeps it across firmware upgrades. It also starts a watcher. When eth0 has received nothing for 30 s while still sending, the watcher saves a capture on its own, in case you reboot before thinking of it. By default the watcher only captures: it never resets or reboots anything.
+
+### Automatic recovery
+
+```sh
+sh /tmp/mtk-fe-dump.sh install --auto-reboot
+```
+
+With `--auto-reboot`, the watcher handles a hang by itself:
+
+1. It captures the state.
+2. It asks the driver to reset the frame engine.
+3. If wired RX hasn't come back after 30 s, it reboots the router.
+
+Your network comes back without you, and the capture is waiting in `/root/mtk-fe-dump/captures/`. The next boot logs which capture belongs to the hang (`logread -e mtk-fe-dump`).
+
+To avoid acting on an idle network, a reboot also needs the switch CPU port's pause counter to be rising. That counter is the hang's signature, and reading it needs `ethtool` (`apk add ethtool` or `opkg install ethtool`). Without `ethtool`, the watcher only captures.
+
+Safeguards:
+- at most one reset attempt every 10 minutes;
+- at most 3 reboots in 24 hours, after which it only captures;
+- a forced reboot if the handling itself gets stuck for 3 minutes.
 
 **When the hang happens**, before rebooting, connect over Wi-Fi and run:
 
@@ -27,7 +48,7 @@ It takes two snapshots 5 s apart, then asks the driver to reset the frame engine
 
 Every capture is saved as a `.tar.gz` in `/root/mtk-fe-dump/captures/`, which survives a reboot. Please attach it to the issue and say whether the reset brought the network back. Each capture also includes a one-line hint (see [Reading the result](#reading-the-result)).
 
-Other commands: `status`, and `uninstall` (keeps the captures).
+Other commands: `status`, and `uninstall` (keeps the captures). Running `install` again, with or without `--auto-reboot`, switches the mode or updates the module, for example after a firmware upgrade.
 
 ### Privacy
 
@@ -80,6 +101,8 @@ mkdir kdbg && tar -C kdbg -xf kernel-debug.tar.zst
 ```
 
 You need `gdb` with aarch64 support (`gdb-multiarch` on Debian/Ubuntu).
+
+`tests/test-watch.sh` exercises the watcher on a router, with the module loaded. It simulates eth0's counters, the pause counter, the reset and the reboot, and goes through 11 scenarios: false alarms, reset that works or not, loop guard, deadman, and so on.
 
 ## License
 
