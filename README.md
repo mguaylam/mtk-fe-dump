@@ -61,7 +61,7 @@ Other commands: `status`, and `uninstall` (keeps the captures). Running `install
 
 ### Privacy
 
-A capture holds the frame engine registers and the driver state. It also holds `/proc/interrupts`, `/proc/softirqs` and `/proc/net/softnet_stat`, plus `/proc/net/dev` (interface names and counters). It adds the `ethtool -S` counters of eth0, eth1 and the switch ports, and the wired-network lines of `dmesg`, leaving out any line that contains a MAC address. It contains no logs, IP addresses or configuration. Kernel pointers do appear in it; they change at every boot. You can unpack it and check before posting.
+A capture holds the frame engine registers and the driver state. It also holds `/proc/interrupts`, `/proc/softirqs` and `/proc/net/softnet_stat`, plus `/proc/net/dev` (interface names and counters). It adds the `ethtool -S` counters of eth0, eth1 and the switch ports, and the wired-network lines of `dmesg`, leaving out any line that contains a MAC address. It also holds `stacks.txt`, the kernel stacks of the frame engine's NAPI threads, taken from a SysRq task dump (`echo t > /proc/sysrq-trigger`, which adds about 5 s to a capture). It contains no logs, IP addresses or configuration. Kernel addresses do appear in it. You can unpack it and check before posting.
 
 ### Extra data for yourself
 
@@ -110,6 +110,14 @@ Apart from `reset`, the module never writes to the hardware or to the driver. It
 | Where to look next | | `PSE iq/oq_sta`, `cdm/gdm_fsm`, `ADMA rx_dbg0/1`, `FE int_status` |
 
 Comparing the two snapshots shows which indexes and state machines still move.
+
+If the driver side is suspected, `stacks.txt` shows where the NAPI threads sleep. A thread waiting in `napi_threaded_poll` while `rx_napi` is `SCHED` and the RX interrupt is masked means a wakeup was lost. Release images have no kernel symbols, so the stacks are raw addresses. Translate them with the `kernel-debug.tar.zst` of the same release:
+
+```sh
+tools/symbolize.sh kdbg/debug/vmlinux stacks.txt state-1.txt
+```
+
+The `kaslr anchor` line of `state-1.txt` corrects for KASLR if your kernel uses it.
 
 ## Building it yourself
 

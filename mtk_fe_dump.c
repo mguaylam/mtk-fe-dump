@@ -414,6 +414,8 @@ static int state_show(struct seq_file *s, void *unused)
 	if (!locked)
 		seq_puts(s, "WARNING: rtnl busy for 2 s, reading without it\n");
 
+	/* Anchor to translate raw stack addresses (tools/symbolize.sh). */
+	seq_printf(s, "kaslr anchor: kfree=%px\n", &kfree);
 	seq_printf(s, "mtk_eth=%px base=%px state=%#lx\n", eth,
 		   FLD(void *, eth, ETH_BASE), FLD(unsigned long, eth, ETH_STATE));
 	seq_printf(s, "function check: rx_napi.poll kfree+%#lx (expect %#x), pending_work.func kfree+%#lx (expect %#x): %s\n",

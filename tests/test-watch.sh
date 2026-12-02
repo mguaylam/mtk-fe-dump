@@ -110,7 +110,7 @@ put eth0/carrier 1
 
 scenario "5. auto-reboot, the FE reset clears the hang"
 printf '#!/bin/sh\necho extra > "$1/extra.txt"\n' > "$T/state/capture-extra.sh"; chmod +x "$T/state/capture-extra.sh"
-rm -f "$T/state/resets"; put reset-heals 1; put mode normal; start; sleep 3; put mode hang
+rm -f "$T/state/resets"; put reset-heals 1; put mode normal; export MTKFD_TEST_STACKS=1; start; unset MTKFD_TEST_STACKS; sleep 3; put mode hang
 check "hang detected" 'wait_for "RX hang" 30'
 check "reset requested" 'wait_for "requesting the driver" 30'
 check "cleared without reboot" 'wait_for "cleared by the FE reset" 30'
@@ -118,6 +118,7 @@ check "no reboot" '! grep -q "simulated reboot" "$H"'
 check "still running" alive
 check "capture holds both snapshots" 'in_archive "mtk_fe_dump state" && in_archive "RX path summary"'
 check "capture records the outcome" 'in_archive "came back"'
+check "NAPI thread stacks captured" 'in_archive "task:napi/mtk_eth" && in_archive "Call trace"'
 check "private extras in their own archive" 'tar -xzOf "$(ls "$T"/state/captures/*-private.tar.gz)" | grep -q extra && ! in_archive "^extra$"'
 stop
 rm -f "$T/state/capture-extra.sh"
