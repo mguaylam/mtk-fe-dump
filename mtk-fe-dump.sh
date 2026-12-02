@@ -239,6 +239,24 @@ recent() {
 	echo "$n"
 }
 
+# Kernel stacks of the frame engine's NAPI threads, from a SysRq task dump:
+# where they sleep tells a lost wakeup from an idle thread. Raw addresses
+# (no kallsyms on release images): see tools/symbolize.sh.
+stacks() {
+	if [ -n "$MTKFD_TEST" ] && [ -z "$MTKFD_TEST_STACKS" ]; then
+		return
+	fi
+	if [ ! -w /proc/sysrq-trigger ]; then
+		echo "no /proc/sysrq-trigger" > "$1/stacks.txt"
+		return
+	fi
+	echo t > /proc/sysrq-trigger
+	dmesg | awk '/sysrq: Show State/ {buf = ""}
+		/ task:/ {p = /task:napi\/mtk_eth/}
+		p {buf = buf $0 "\n"}
+		END {printf "%s", buf}' > "$1/stacks.txt"
+}
+
 # Ask the driver for an FE reset; 0 if RX came back.
 try_reset() {
 	local d=$1 rx0 t=0 back=
@@ -302,6 +320,8 @@ capture() {
 		"$DIR/capture-extra.sh" "$d-private" > "$d-private/capture-extra.log" 2>&1
 		tar -C "$CAPTURES" -czf "$CAPTURES/mtk-fe-$ts-private.tar.gz" "$ts-private" && rm -rf "$d-private"
 	fi
+	# After the full dmesg was saved: the task dump floods the kernel log.
+	stacks "$d"
 	if [ "$reset" = 1 ] && try_reset "$d" >&2; then rc=0; fi
 	verdict "$d" > "$d/hint.txt"
 	tar -C "$CAPTURES" -czf "$CAPTURES/mtk-fe-$ts.tar.gz" "$ts" && rm -rf "$d"
