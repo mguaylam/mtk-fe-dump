@@ -19,7 +19,7 @@ GDB=${GDB:-$(command -v gdb-multiarch || command -v gdb)}
 FIELDS='
 ETH_DEV|mtk_eth|dev|8
 ETH_BASE|mtk_eth|base|8
-ETH_DUMMY_DEV|mtk_eth|dummy_dev|8
+ETH_DUMMY_DEV|mtk_eth|dummy_dev|0
 ETH_NETDEV|mtk_eth|netdev|24
 ETH_MAC|mtk_eth|mac|24
 ETH_IRQ|mtk_eth|irq|12
@@ -97,6 +97,8 @@ printf '%s\n%s\n' "$FIELDS" "$OPTIONAL" | while IFS='|' read -r name st member s
 	printf '%s\n' "output/x sizeof(((struct $st *)0)->$member)" >> "$CMDS"
 	printf '%s\n' "echo \\n" >> "$CMDS"
 done
+# dummy_dev is a pointer since 6.9 (alloc_netdev_dummy), embedded before.
+printf '%s\n' "echo @DUMMY_TYPE=" "whatis ((struct mtk_eth *)0)->dummy_dev" "echo \\n" >> "$CMDS"
 for s in rx_ring_elem; do
 	printf '%s\n' "echo @SIZEOF_$s=" >> "$CMDS"
 	printf '%s\n' "output/x sizeof(((struct mtk_eth *)0)->rx_ring[0])" >> "$CMDS"
@@ -139,6 +141,11 @@ if [ "$(echo "$shift_or_size" | grep -c define)" -ne 1 ]; then
 	echo "gen-layout: need exactly one of rx.desc_shift / rx.desc_size" >&2; fail=1
 fi
 echo "$shift_or_size"
+case "$(grep -o '^@DUMMY_TYPE=type = .*' "$OUT")" in
+*"struct net_device *") ;;
+*"struct net_device") printf '#define %-22s 1\n' ETH_DUMMY_DEV_EMBEDDED ;;
+*) echo "gen-layout: unknown type for mtk_eth.dummy_dev" >&2; fail=1 ;;
+esac
 rxr=$(val SIZEOF_rx_ring_elem)
 [ -n "$rxr" ] || { echo "gen-layout: sizeof(struct mtk_rx_ring) not found" >&2; fail=1; }
 printf '#define %-22s %s\n' RXR_SIZE "$rxr"

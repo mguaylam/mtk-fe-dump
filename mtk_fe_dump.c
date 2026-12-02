@@ -97,6 +97,16 @@ static u32 rm(const struct fe *fe, u32 field)
 	return FLD(u32, fe->rm, field);
 }
 
+/* The NAPI contexts hang off a dummy netdev: a pointer since 6.9. */
+static struct net_device *dummy_dev(void *eth)
+{
+#ifdef ETH_DUMMY_DEV_EMBEDDED
+	return (struct net_device *)((u8 *)eth + ETH_DUMMY_DEV);
+#else
+	return FLD(struct net_device *, eth, ETH_DUMMY_DEV);
+#endif
+}
+
 static bool reg_ok(u32 off)
 {
 	return off < FE_REG_LIMIT && !(off & 3);
@@ -162,7 +172,7 @@ static bool find_eth(struct fe *fe, const char **why)
 			goto bad;
 	rx_napi = (struct napi_struct *)((u8 *)eth + ETH_RX_NAPI);
 	*why = "layout check failed: rx_napi / rx_ring mismatch";
-	if (rx_napi->dev != FLD(struct net_device *, eth, ETH_DUMMY_DEV) ||
+	if (rx_napi->dev != dummy_dev(eth) ||
 	    FLD(u32, eth, ETH_RX_RING + RXR_CRX_IDX_REG) != rm(fe, RM_PDMA_PCRX_PTR))
 		goto bad;
 	fe->eth = eth;
