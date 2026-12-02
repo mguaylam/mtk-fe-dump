@@ -74,7 +74,7 @@ check() {
 
 scenario() { echo; echo "== $1"; : > "$H"; }
 config() { echo "auto_reboot=$1" > "$T/state/config"; }
-archive() { ls -t "$T"/state/captures/*.tar.gz 2>/dev/null | head -1; }
+archive() { ls -t "$T"/state/captures/*[0-9].tar.gz 2>/dev/null | head -1; }
 in_archive() { tar -xzOf "$(archive)" 2>/dev/null | grep -q "$1"; }
 
 setup
@@ -93,7 +93,7 @@ check "capture" 'wait_for "saved .*tar.gz" 40'
 check "no reset" '[ ! -f "$T/fe-reset" ] && ! grep -q "FE reset" "$H"'
 check "no reboot" '! grep -q "simulated reboot" "$H"'
 put mode normal
-check "rearmed when RX resumes" 'wait_for "receiving again" 45'
+check "rearmed when RX resumes" 'wait_for "RX is back" 45'
 check "still running" alive
 stop
 
@@ -109,6 +109,7 @@ stop
 put eth0/carrier 1
 
 scenario "5. auto-reboot, the FE reset clears the hang"
+printf '#!/bin/sh\necho extra > "$1/extra.txt"\n' > "$T/state/capture-extra.sh"; chmod +x "$T/state/capture-extra.sh"
 rm -f "$T/state/resets"; put reset-heals 1; put mode normal; start; sleep 3; put mode hang
 check "hang detected" 'wait_for "RX hang" 30'
 check "reset requested" 'wait_for "requesting the driver" 30'
@@ -117,7 +118,9 @@ check "no reboot" '! grep -q "simulated reboot" "$H"'
 check "still running" alive
 check "capture holds both snapshots" 'in_archive "mtk_fe_dump state" && in_archive "RX path summary"'
 check "capture records the outcome" 'in_archive "came back"'
+check "private extras in their own archive" 'tar -xzOf "$(ls "$T"/state/captures/*-private.tar.gz)" | grep -q extra && ! in_archive "^extra$"'
 stop
+rm -f "$T/state/capture-extra.sh"
 
 scenario "6. auto-reboot, the reset doesn't help: reboot"
 rm -f "$T/state/resets"; put reset-heals 0; put mode normal; start; sleep 3; put mode hang
@@ -145,7 +148,7 @@ n=$(date +%s); printf '%s\n%s\n%s\n' "$n" "$n" "$n" > "$T/state/reboots"; rm -f 
 put mode normal; start; sleep 3; put mode hang
 check "no reboot (loop guard)" 'wait_for "NOT rebooting" 60'
 put mode normal
-check "RX back detected" 'wait_for "without a reboot" 45'
+check "RX back detected" 'wait_for "back without a reboot" 45'
 check "still running" alive
 check "no simulated reboot" '! grep -q "simulated reboot" "$H"'
 stop
@@ -159,8 +162,8 @@ check "watcher stopped" 'sleep 2; ! alive'
 stop
 # The blocked capture outlives the watcher the deadman stopped: end it
 # before its sleep, or it would carry on once the sleep is gone.
-for p in $(pgrep -f "$S watch"); do kill "$p" 2>/dev/null; done
-for p in $(pgrep -f "sleep 3600"); do kill "$p" 2>/dev/null; done
+for p in $(pgrep -f "^sh $S watch$"); do kill "$p" 2>/dev/null; done
+for p in $(pgrep -f "^sleep 3600$"); do kill "$p" 2>/dev/null; done
 
 scenario "11. auto-reboot without a pause counter: capture only"
 put pauses -1; put mode normal; start
