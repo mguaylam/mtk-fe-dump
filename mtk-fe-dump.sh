@@ -12,10 +12,14 @@
 #   mtk-fe-dump.sh status
 #   mtk-fe-dump.sh uninstall
 #
-# The watcher captures when eth0 has received nothing for 30 s while still
-# sending. With --auto-reboot, it then tries the driver's FE reset and
-# reboots if wired RX doesn't come back; this also needs the switch CPU
-# port's pause counter (ethtool) to be rising, the hang's signature.
+# The watcher captures when the frame engine's RX interrupt has not fired
+# for 30 s while its TX interrupt keeps firing. With --auto-reboot, it then
+# tries the driver's FE reset and reboots if RX doesn't come back; this also
+# needs the switch CPU port's pause counter (ethtool) to be rising.
+#
+# An executable $DIR/capture-extra.sh, if present, is run with a directory
+# as argument at each capture; whatever it writes there goes to a separate
+# mtk-fe-<date>-private.tar.gz, meant for you, not for posting.
 
 REPO=mguaylam/mtk-fe-dump
 TAG=@TAG@                       # set by the release workflow
@@ -49,6 +53,9 @@ if [ -n "$MTKFD_TEST" ]; then
 	RESET_WAIT=${MTKFD_RESET_WAIT:-6}
 	DEADMAN=${MTKFD_DEADMAN:-40}
 fi
+# Fire drill (MTKFD_DRILL=1 mtk-fe-dump.sh watch): RX is reported frozen and
+# the pause counter rising, so the real handling runs: capture, FE reset,
+# reboot. Only to check that recovery works on your router.
 
 say() { echo "mtk-fe-dump: $*"; }
 log() { logger -t mtk-fe-dump "$*"; say "$*"; [ -d "$DIR" ] && echo "$(date '+%F %T') $*" >> "$DIR/history.log"; }
@@ -165,8 +172,26 @@ do_status() {
 	say "$(ls "$CAPTURES"/*.tar.gz 2>/dev/null | wc -l) capture(s) in $CAPTURES"
 }
 
-rx() { cat "$NET/statistics/rx_packets" 2>/dev/null; }
-tx() { cat "$NET/statistics/tx_packets" 2>/dev/null; }
+# RX and TX interrupt counts of the frame engine, summed over the CPUs. The
+# driver requests TX before RX, so RX has the higher number. They count
+# what the CPU really gets, unlike eth0's hardware counters.
+fe_irqs() {
+	awk 'NR == 1 {n = NF; next}
+	     /15100000\.ethernet/ {s = 0; for (i = 2; i <= n + 1; i++) s += $i
+	                            k++; irq[k] = $1 + 0; v[k] = s}
+	     END {if (k == 2) print (irq[1] > irq[2] ? v[1] " " v[2] : v[2] " " v[1])}' /proc/interrupts
+}
+
+rx() {
+	[ -n "$MTKFD_TEST" ] && { cat "$NET/statistics/rx_packets"; return; }
+	[ -n "$MTKFD_DRILL" ] && { echo 0; return; }
+	fe_irqs | cut -d' ' -f1
+}
+
+tx() {
+	[ -n "$MTKFD_TEST" ] && { cat "$NET/statistics/tx_packets"; return; }
+	fe_irqs | cut -d' ' -f2
+}
 
 # Pause frames the switch CPU port (p05/p06 on MT7531) received from the
 # SoC: 0 in normal operation, rising during the hang. -1 if unavailable.
@@ -175,6 +200,7 @@ pauses() {
 		cat "$MTKFD_TEST/pauses"
 		return
 	fi
+	[ -n "$MTKFD_DRILL" ] && { date +%s; return; }
 	command -v ethtool >/dev/null 2>&1 || { echo -1; return; }
 	ethtool -S eth0 2>/dev/null |
 		awk '/p0[56]_RxPause:/ {s += $2; f = 1} END {print f ? s : -1}'
@@ -184,10 +210,22 @@ snap() {
 	cat "$DBG/state" > "$1/state-$2.txt"
 	cat "$DBG/regs" > "$1/regs-$2.txt"
 	cat /proc/interrupts > "$1/interrupts-$2.txt"
+	cat /proc/softirqs > "$1/softirqs-$2.txt"
+	cat /proc/net/softnet_stat > "$1/softnet_stat-$2.txt"
 	cat /proc/net/dev > "$1/net-dev-$2.txt"
 	if command -v ethtool >/dev/null 2>&1; then
-		for i in eth0 eth1; do echo "## $i"; ethtool -S "$i"; done > "$1/ethtool-$2.txt" 2>&1
+		for i in eth0 eth1 $(switch_ports); do echo "## $i"; ethtool -S "$i"; done > "$1/ethtool-$2.txt" 2>&1
 	fi
+}
+
+# The switch ports behind eth0 (DSA user ports).
+switch_ports() {
+	local i idx
+	idx=$(cat /sys/class/net/eth0/ifindex 2>/dev/null) || return
+	for i in /sys/class/net/*; do
+		[ "$(cat "$i/iflink" 2>/dev/null)" = "$idx" ] && [ "${i##*/}" != eth0 ] &&
+			[ ! -d "$i/bridge" ] && echo "${i##*/}"
+	done
 }
 
 # Number of lines of $1 (timestamps) less than $2 seconds old.
@@ -201,7 +239,7 @@ recent() {
 	echo "$n"
 }
 
-# Ask the driver for an FE reset; 0 if eth0 RX came back.
+# Ask the driver for an FE reset; 0 if RX came back.
 try_reset() {
 	local d=$1 rx0 t=0 back=
 	rx0=$(rx)
@@ -217,9 +255,9 @@ try_reset() {
 		[ "$(rx)" != "$rx0" ] && { back=1; break; }
 	done
 	if [ -n "$back" ]; then
-		echo "eth0 RX came back $t s after the reset" > "$d/reset.txt"
+		echo "RX came back $t s after the reset" > "$d/reset.txt"
 	else
-		echo "eth0 RX still frozen $RESET_WAIT s after the reset" > "$d/reset.txt"
+		echo "RX still frozen $RESET_WAIT s after the reset" > "$d/reset.txt"
 	fi
 	log "$(cat "$d/reset.txt")"
 	snap "$d" after-reset
@@ -259,10 +297,16 @@ capture() {
 	# Only the wired network lines: no MAC or IP addresses from elsewhere.
 	dmesg | grep -iE 'mtk|eth[0-9]|15100000|mt753|dsa|lan[0-9]|wan|link is|timed out|reset' |
 		grep -viE '([0-9a-f]{2}:){5}[0-9a-f]{2}' > "$d/dmesg.txt"
+	if [ -x "$DIR/capture-extra.sh" ]; then
+		mkdir -p "$d-private"
+		"$DIR/capture-extra.sh" "$d-private" > "$d-private/capture-extra.log" 2>&1
+		tar -C "$CAPTURES" -czf "$CAPTURES/mtk-fe-$ts-private.tar.gz" "$ts-private" && rm -rf "$d-private"
+	fi
 	if [ "$reset" = 1 ] && try_reset "$d" >&2; then rc=0; fi
 	verdict "$d" > "$d/hint.txt"
 	tar -C "$CAPTURES" -czf "$CAPTURES/mtk-fe-$ts.tar.gz" "$ts" && rm -rf "$d"
-	ls -1 "$CAPTURES"/mtk-fe-*.tar.gz 2>/dev/null | sort -r | tail -n +$((KEEP + 1)) | xargs -r rm -f
+	ls -1 "$CAPTURES"/mtk-fe-*[0-9].tar.gz 2>/dev/null | sort -r | tail -n +$((KEEP + 1)) | xargs -r rm -f
+	ls -1 "$CAPTURES"/mtk-fe-*-private.tar.gz 2>/dev/null | sort -r | tail -n +$((KEEP + 1)) | xargs -r rm -f
 	echo "$CAPTURES/mtk-fe-$ts.tar.gz"
 	return $rc
 }
@@ -274,7 +318,8 @@ do_capture() {
 	f=$(capture "$([ "$1" = --reset ] && echo 1)")
 	say "hint: $(tar -xzOf "$f" "$(basename "$f" .tar.gz | sed 's/^mtk-fe-//')/hint.txt")"
 	say "saved $f"
-	say "please attach it to $ISSUE"
+	[ -f "${f%.tar.gz}-private.tar.gz" ] && say "and ${f%.tar.gz}-private.tar.gz (yours, not for posting)"
+	say "please attach $(basename "$f") to $ISSUE"
 }
 
 reboot_now() {
@@ -308,13 +353,13 @@ disarm_deadman() {
 handle_hang() {
 	local auto=$1 f rx_frozen may_reboot=
 	if [ "$auto" != 1 ]; then
-		log "eth0 has received nothing for $((THRESHOLD * INTERVAL)) s while still sending: capturing"
+		log "no RX interrupt for $((THRESHOLD * INTERVAL)) s while TX keeps going: capturing"
 		f=$(capture 0)
 		log "saved $f"
 		return
 	fi
 	[ "$(recent reboots 86400)" -lt "$MAX_REBOOTS" ] && may_reboot=1
-	log "RX hang: eth0 has received nothing for $((THRESHOLD * INTERVAL)) s while the switch CPU port gets pause frames; capturing"
+	log "RX hang: no RX interrupt for $((THRESHOLD * INTERVAL)) s while TX keeps going and the switch gets pause frames; capturing"
 	[ -n "$may_reboot" ] && arm_deadman
 	if [ "$(recent resets "$RESET_GAP")" -gt 0 ]; then
 		log "reset already tried less than $RESET_GAP s ago: not trying again"
@@ -328,7 +373,7 @@ handle_hang() {
 		log "already $MAX_REBOOTS reboots in 24 h: NOT rebooting; capture: $f"
 		rx_frozen=$(rx)
 		while [ "$(rx)" = "$rx_frozen" ]; do sleep 30; done
-		log "eth0 is receiving again without a reboot"
+		log "RX is back without a reboot"
 		return
 	fi
 	disarm_deadman
@@ -352,7 +397,11 @@ do_watch() {
 			auto=1
 		fi
 	fi
-	log "watching eth0 ($([ "$auto" = 1 ] && echo 'auto-reboot' || echo 'capture only'))"
+	if [ -z "$MTKFD_TEST$MTKFD_DRILL" ] && [ -z "$(fe_irqs)" ]; then
+		log "cannot find the frame engine's RX and TX interrupts: watcher stopped"
+		exit 1
+	fi
+	log "watching the frame engine ($([ "$auto" = 1 ] && echo 'auto-reboot' || echo 'capture only'))$([ -n "$MTKFD_DRILL" ] && echo ', FIRE DRILL')"
 	rx0=$(rx); tx0=$(tx); pa0=$(pauses)
 	while sleep "$INTERVAL"; do
 		r=$(rx); t=$(tx); p=$(pauses)
@@ -372,7 +421,7 @@ do_watch() {
 		if [ "$auto" != 1 ]; then
 			# One capture per hang: rearm once RX moves again.
 			while [ "$(rx)" = "$r" ]; do sleep 30; done
-			log "eth0 is receiving again"
+			log "RX is back"
 		fi
 		n=0; rx0=$(rx); tx0=$(tx); pa0=$(pauses)
 	done

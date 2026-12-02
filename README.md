@@ -15,7 +15,7 @@ sh /tmp/mtk-fe-dump.sh install
 
 `curl` is needed (`apk add curl` on 25.12, `opkg install curl` on 24.10): the built-in `wget` can time out on GitHub downloads.
 
-This downloads the module built for your OpenWrt release, checks its checksum, loads it at every boot, and keeps it across firmware upgrades. It also starts a watcher. When eth0 has received nothing for 30 s while still sending, the watcher saves a capture on its own, in case you reboot before thinking of it. By default the watcher only captures: it never resets or reboots anything.
+This downloads the module built for your OpenWrt release, checks its checksum, loads it at every boot, and keeps it across firmware upgrades. It also starts a watcher. When the frame engine's RX interrupt hasn't fired for 30 s while its TX interrupt keeps firing (the hang's signature in `/proc/interrupts`), the watcher saves a capture on its own, in case you reboot before thinking of it. By default the watcher only captures: it never resets or reboots anything.
 
 ### Automatic recovery
 
@@ -38,6 +38,15 @@ Safeguards:
 - at most 3 reboots in 24 hours, after which it only captures;
 - a forced reboot if the handling itself gets stuck for 3 minutes.
 
+To check that recovery really works on your router, run a fire drill. It reports RX as frozen and the pause counter as rising, so the real sequence runs: capture, FE reset, **real reboot**.
+
+```sh
+/etc/init.d/mtk-fe-dump stop
+MTKFD_DRILL=1 /root/mtk-fe-dump/mtk-fe-dump.sh watch
+```
+
+After the reboot, `logread -e mtk-fe-dump` should show the capture of the drill. The drill counts toward the 3 reboots per 24 hours.
+
 **When the hang happens**, before rebooting, connect over Wi-Fi and run:
 
 ```sh
@@ -52,7 +61,18 @@ Other commands: `status`, and `uninstall` (keeps the captures). Running `install
 
 ### Privacy
 
-A capture holds frame engine registers, driver state, `/proc/interrupts`, `/proc/net/dev` (interface names and counters), `ethtool -S` counters, and the wired-network lines of `dmesg` with any line containing a MAC address left out. It contains no logs, IP addresses or configuration. Kernel pointers do appear in it; they change at every boot. You can unpack it and check before posting.
+A capture holds the frame engine registers and the driver state. It also holds `/proc/interrupts`, `/proc/softirqs` and `/proc/net/softnet_stat`, plus `/proc/net/dev` (interface names and counters). It adds the `ethtool -S` counters of eth0, eth1 and the switch ports, and the wired-network lines of `dmesg`, leaving out any line that contains a MAC address. It contains no logs, IP addresses or configuration. Kernel pointers do appear in it; they change at every boot. You can unpack it and check before posting.
+
+### Extra data for yourself
+
+You may want more than what's fit to post, such as logs, PPE entries or firewall state. If `/root/mtk-fe-dump/capture-extra.sh` exists and is executable, every capture runs it with a directory as argument. Whatever it writes there goes to a separate `mtk-fe-<date>-private.tar.gz`, which is meant for you and not for posting. For example:
+
+```sh
+#!/bin/sh
+logread > "$1/logread.txt"
+dmesg > "$1/dmesg.txt"
+cat /sys/kernel/debug/ppe0/entries > "$1/ppe0.txt"
+```
 
 ## Compatibility
 
