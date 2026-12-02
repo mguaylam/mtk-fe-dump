@@ -91,16 +91,16 @@ OUT=$(mktemp)
 trap 'rm -f "$CMDS" "$OUT"' EXIT
 printf '%s\n%s\n' "$FIELDS" "$OPTIONAL" | while IFS='|' read -r name st member size; do
 	[ -n "$name" ] || continue
-	echo "echo @$name=" >> "$CMDS"
-	echo "output/x (unsigned long)&((struct $st *)0)->$member" >> "$CMDS"
-	echo "echo \\n@${name}_SZ=" >> "$CMDS"
-	echo "output/x sizeof(((struct $st *)0)->$member)" >> "$CMDS"
-	echo "echo \\n" >> "$CMDS"
+	printf '%s\n' "echo @$name=" >> "$CMDS"
+	printf '%s\n' "output/x (unsigned long)&((struct $st *)0)->$member" >> "$CMDS"
+	printf '%s\n' "echo \\n@${name}_SZ=" >> "$CMDS"
+	printf '%s\n' "output/x sizeof(((struct $st *)0)->$member)" >> "$CMDS"
+	printf '%s\n' "echo \\n" >> "$CMDS"
 done
 for s in rx_ring_elem; do
-	echo "echo @SIZEOF_$s=" >> "$CMDS"
-	echo "output/x sizeof(((struct mtk_eth *)0)->rx_ring[0])" >> "$CMDS"
-	echo "echo \\n" >> "$CMDS"
+	printf '%s\n' "echo @SIZEOF_$s=" >> "$CMDS"
+	printf '%s\n' "output/x sizeof(((struct mtk_eth *)0)->rx_ring[0])" >> "$CMDS"
+	printf '%s\n' "echo \\n" >> "$CMDS"
 done
 # One -ex per command: gdb stops a sourced command file at its first error,
 # and the optional fields are expected to fail.
