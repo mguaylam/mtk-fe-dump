@@ -242,7 +242,15 @@ recent() {
 # Kernel stacks of the frame engine's NAPI threads, from a SysRq task dump:
 # where they sleep tells a lost wakeup from an idle thread. Raw addresses
 # (no kallsyms on release images): see tools/symbolize.sh.
+# The dump runs to thousands of lines, and console output is synchronous: at a
+# serial console's speed it holds a CPU for seconds, long enough for the Wi-Fi
+# firmware to miss a deadline and mt7915 to reset the whole chip. So the dump
+# (KERN_INFO) goes to the log only, while warnings still reach the console. The
+# sleep lets the console pass over the dump before its level comes back.
+# Read with cat: ash's read takes a byte at a time, and a sysctl file read past
+# its first byte returns nothing.
 stacks() {
+	local con
 	if [ -n "$MTKFD_TEST" ] && [ -z "$MTKFD_TEST_STACKS" ]; then
 		return
 	fi
@@ -250,7 +258,12 @@ stacks() {
 		echo "no /proc/sysrq-trigger" > "$1/stacks.txt"
 		return
 	fi
+	con=$(cat /proc/sys/kernel/printk)
+	con=${con%%[!0-9]*}
+	[ "$con" -gt 5 ] && echo 5 > /proc/sys/kernel/printk
 	echo t > /proc/sysrq-trigger
+	sleep 1
+	[ "$con" -gt 5 ] && echo "$con" > /proc/sys/kernel/printk
 	dmesg | awk '/sysrq: Show State/ {buf = ""}
 		/ task:/ {p = /task:napi\/mtk_eth/}
 		p {buf = buf $0 "\n"}
