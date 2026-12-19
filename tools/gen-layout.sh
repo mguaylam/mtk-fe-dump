@@ -30,6 +30,7 @@ ETH_TX_NAPI|mtk_eth|tx_napi|0
 ETH_RX_NAPI|mtk_eth|rx_napi|0
 ETH_PENDING_WORK|mtk_eth|pending_work|0
 ETH_STATE|mtk_eth|state|8
+ETH_PPE|mtk_eth|ppe|0
 ETH_SOC|mtk_eth|soc|8
 ETH_RX_EVENTS|mtk_eth|rx_events|4
 ETH_RX_PACKETS|mtk_eth|rx_packets|4
@@ -43,6 +44,10 @@ ETH_RESET_QDMA_HANG|mtk_eth|reset.qdma_hang_count|1
 ETH_RESET_ADMA_HANG|mtk_eth|reset.adma_hang_count|1
 MAC_ID|mtk_mac|id|4
 MAC_HW|mtk_mac|hw|8
+PPE_ETH|mtk_ppe|eth|8
+PPE_BASE|mtk_ppe|base|8
+PPE_FOE_TABLE|mtk_ppe|foe_table|8
+PPE_FOE_PHYS|mtk_ppe|foe_phys|8
 RXR_DMA|mtk_rx_ring|dma|8
 RXR_PHYS|mtk_rx_ring|phys|8
 RXR_BUF_SIZE|mtk_rx_ring|buf_size|2
@@ -57,6 +62,7 @@ TXR_FREE_COUNT|mtk_tx_ring|free_count|0
 TXR_DMA_SIZE|mtk_tx_ring|dma_size|4
 TXR_CPU_IDX|mtk_tx_ring|cpu_idx|4
 SOC_REG_MAP|mtk_soc_data|reg_map|8
+SOC_FOE_ENTRY_SIZE|mtk_soc_data|foe_entry_size|2
 SOC_RX_IRQ_DONE_MASK|mtk_soc_data|rx.irq_done_mask|4
 RM_TX_IRQ_MASK|mtk_reg_map|tx_irq_mask|4
 RM_TX_IRQ_STATUS|mtk_reg_map|tx_irq_status|4
