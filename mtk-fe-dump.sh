@@ -31,6 +31,7 @@ CAPTURES=$DIR/captures
 KEEP=5                          # captures kept
 DBG=/sys/kernel/debug/mtk_fe_dump
 FE_RESET=$DBG/reset
+STALL=$DBG/stall
 INIT=/etc/init.d/mtk-fe-dump
 NET=/sys/class/net/eth0
 ISSUE=https://github.com/openwrt/openwrt/issues/26976
@@ -164,6 +165,11 @@ do_status() {
 		say "module not loaded"
 	fi
 	if pgrep -f "$SELF watch" >/dev/null 2>&1; then say "watcher running"; else say "watcher not running"; fi
+	if grep -qs '^armed=1' "$STALL"; then
+		say "early PPE snapshot armed ($(sed -n 's/.* count=/stalls seen: /p' "$STALL"))"
+	else
+		say "early PPE snapshot not armed"
+	fi
 	if auto_reboot; then
 		say "auto-reboot on (pause counter: $([ "$(pauses)" = -1 ] && echo 'missing, install ethtool' || echo ok))"
 	else
@@ -206,7 +212,19 @@ pauses() {
 		awk '/p0[56]_RxPause:/ {s += $2; f = 1} END {print f ? s : -1}'
 }
 
+# The module samples RX ten times a second and, as soon as it stops, keeps a
+# copy of the PPE entry of the frame it stopped on. That copy is gone from the
+# hardware long before this script notices the hang.
+arm_stall() {
+	[ -z "$MTKFD_TEST" ] && [ -w "$STALL" ] && echo 1 > "$STALL"
+}
+
+stalled() {
+	[ -z "$MTKFD_TEST" ] && grep -qs '^armed=1 stalled=1 ' "$STALL"
+}
+
 snap() {
+	[ -r "$STALL" ] && cat "$STALL" > "$1/stall-$2.txt"
 	cat "$DBG/state" > "$1/state-$2.txt"
 	cat "$DBG/regs" > "$1/regs-$2.txt"
 	cat /proc/interrupts > "$1/interrupts-$2.txt"
@@ -434,6 +452,7 @@ do_watch() {
 		log "cannot find the frame engine's RX and TX interrupts: watcher stopped"
 		exit 1
 	fi
+	arm_stall
 	log "watching the frame engine ($([ "$auto" = 1 ] && echo 'auto-reboot' || echo 'capture only'))$([ -n "$MTKFD_DRILL" ] && echo ', FIRE DRILL')"
 	rx0=$(rx); tx0=$(tx); pa0=$(pauses)
 	while sleep "$INTERVAL"; do
@@ -444,9 +463,10 @@ do_watch() {
 		fi
 		n=$((n + 1))
 		[ "$n" -lt "$THRESHOLD" ] && continue
-		# Not the hang if nothing is sent either (an idle link), or, for a
-		# reboot, if the switch isn't being paused.
-		if [ "$t" -le "$tx0" ] || { [ "$auto" = 1 ] && [ "$p" -le "$pa0" ]; }; then
+		# Not the hang if nothing is sent either (an idle link), unless the
+		# module saw RX stop, or, for a reboot, if the switch isn't being
+		# paused.
+		if { [ "$t" -le "$tx0" ] && ! stalled; } || { [ "$auto" = 1 ] && [ "$p" -le "$pa0" ]; }; then
 			n=0; rx0=$r; tx0=$t; pa0=$p
 			continue
 		fi

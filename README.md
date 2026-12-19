@@ -17,6 +17,8 @@ sh /tmp/mtk-fe-dump.sh install
 
 This downloads the module built for your OpenWrt release, checks its checksum, loads it at every boot, and keeps it across firmware upgrades. It also starts a watcher. When the frame engine's RX interrupt hasn't fired for 30 s while its TX interrupt keeps firing (the hang's signature in `/proc/interrupts`), the watcher saves a capture on its own, in case you reboot before thinking of it. By default the watcher only captures: it never resets or reboots anything.
 
+The watcher also arms an early snapshot in the module. Ten times a second, the module checks that RX is moving. Half a second after it stops, it saves the PPE (hardware flow offload) entry of the frame that RX stopped on, as it is in memory and in the PPE cache. Nobody can do this by hand: the hardware ages an idle entry within seconds, and the driver clears the whole cache when a flow expires, 30 s after its last frame. The capture taken later includes what was saved.
+
 ### Automatic recovery
 
 ```sh
@@ -63,6 +65,8 @@ Other commands: `status`, and `uninstall` (keeps the captures). Running `install
 
 A capture holds the frame engine registers and the driver state. It also holds `/proc/interrupts`, `/proc/softirqs` and `/proc/net/softnet_stat`, plus `/proc/net/dev` (interface names and counters). It adds the `ethtool -S` counters of eth0, eth1 and the switch ports, and the wired-network lines of `dmesg`, leaving out any line that contains a MAC address. It also holds `stacks.txt`, the kernel stacks of the frame engine's NAPI threads, taken from a SysRq task dump (`echo t > /proc/sysrq-trigger`, which adds about 5 s to a capture). It contains no logs, IP addresses or configuration. Kernel addresses do appear in it. You can unpack it and check before posting.
 
+`stall-*.txt` describes the PPE entry of the frame RX stopped on: its state, type, output port and flags, and which words differ between memory and the cache. It doesn't hold the entry's IP or MAC addresses.
+
 ### Extra data for yourself
 
 You may want more than what's fit to post, such as logs, PPE entries or firewall state. If `/root/mtk-fe-dump/capture-extra.sh` exists and is executable, every capture runs it with a directory as argument. Whatever it writes there goes to a separate `mtk-fe-<date>-private.tar.gz`, which is meant for you and not for posting. For example:
@@ -97,8 +101,9 @@ In `/sys/kernel/debug/mtk_fe_dump/`:
 | `regs` | A decoded summary of the RX path, then the register ranges that MediaTek's SDK dumps when it detects a DMA hang (`mtk_dump_netsys_info()`: FE, PDMA, QDMA, WDMA, PPE, GMAC), in the same format. |
 | `state` | `mtk_eth_soc` driver state: RX ring indexes and descriptors, NAPI state and threads, IRQ lines. |
 | `reset` | `echo 1 > reset` queues the driver's own FE reset (`mtk_pending_work`). This is what the driver's DMA hang monitor does when it detects a hang. |
+| `stall` | `echo 1 > stall` arms the early snapshot (the watcher does it), `echo 0` disarms it. Reading it shows the last stall and the PPE entry saved then. |
 
-Apart from `reset`, the module never writes to the hardware or to the driver. It does nothing until one of the files is accessed.
+The module does nothing until one of the files is accessed. Apart from `reset`, it never writes to the driver, and it writes to the hardware in one case only: reading the PPE cache takes commands, which `stall` sends once per stall, after RX has stopped. While RX works, it only reads.
 
 ## Reading the result
 
@@ -119,6 +124,20 @@ tools/symbolize.sh kdbg/debug/vmlinux stacks.txt state-1.txt
 
 The `kaslr anchor` line of `state-1.txt` corrects for KASLR if your kernel uses it.
 
+### The PPE entry (`stall-*.txt`)
+
+The first hang captured on the issue stopped on a frame that the PPE had marked "multicast to CPU" (`reason=0x18`) and addressed to port 14, although it belonged to an ordinary TCP flow. This file tells where that came from:
+
+| `memory` | `cache` | Meaning |
+|---|---|---|
+| `multicast 0` | `multicast 1`, or other words differ | the PPE worked from a damaged cache line |
+| `multicast 1` | `multicast 1` | the entry was already wrong in memory: look at what the driver wrote |
+| `multicast 0` | identical | not conclusive: the line may have been reloaded since, or the fault is elsewhere |
+
+Word 0 (`ib1`) holds a timestamp and the state, which the hardware updates, so a difference there alone means nothing. `line 0` should read `LOCK` in MediaTek's own driver, which reserves that line; Linux doesn't lock it.
+
+A count of 0 means that RX never stopped in the way the module looks for, or that the watcher wasn't running.
+
 ## Building it yourself
 
 ```sh
@@ -129,6 +148,8 @@ mkdir kdbg && tar -C kdbg -xf kernel-debug.tar.zst
 ```
 
 You need `gdb` with aarch64 support (`gdb-multiarch` on Debian/Ubuntu).
+
+`tests/test-stall.c` runs the stall detection and the cache commands against a simulated chip, on any machine (the command is at the top of the file).
 
 `tests/test-watch.sh` exercises the watcher on a router, with the module loaded. It simulates eth0's counters, the pause counter, the reset and the reboot, and goes through 11 scenarios: false alarms, reset that works or not, loop guard, deadman, and so on.
 
