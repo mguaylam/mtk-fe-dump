@@ -11,7 +11,7 @@ KD=$(ls -d "$SDK"/build_dir/target-*/linux-*/linux-[0-9]*)
 TC=$(ls -d "$SDK"/staging_dir/toolchain-*)
 SRC=$(mktemp -d)
 "$HERE"/tools/gen-layout.sh "$VMLINUX" > "$SRC"/layout.h
-cp "$HERE"/mtk_fe_dump.c "$HERE"/Kbuild "$SRC"/
+cp "$HERE"/mtk_fe_dump.c "$HERE"/stall.h "$HERE"/Kbuild "$SRC"/
 export STAGING_DIR="$SDK/staging_dir"
 make -C "$KD" ARCH=arm64 CROSS_COMPILE="$TC/bin/aarch64-openwrt-linux-musl-" M="$SRC" modules
 cp "$SRC"/mtk_fe_dump.ko "$SRC"/layout.h "$HERE"/

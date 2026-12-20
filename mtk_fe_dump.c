@@ -20,9 +20,19 @@
  *       used once a hang has been captured, to learn whether the reset path
  *       recovers it without a reboot.
  *
- * Apart from that explicit reset request, nothing is ever written, neither
- * to the hardware nor to the driver, and the module does nothing until one
- * of the files is accessed.
+ *   /sys/kernel/debug/mtk_fe_dump/stall  (write "1" to arm, "0" to disarm)
+ *       Once armed, samples the RX path every 100 ms. When CDM1, the block
+ *       that hands frames to the CPU, has stopped for 0.5 s, it decodes the
+ *       frame it stopped on and keeps a comparison of that frame's PPE entry
+ *       in memory and in the PPE cache. Both copies are short-lived: the
+ *       hardware ages an idle entry within seconds, and the driver clears
+ *       the whole cache when a flow expires, 30 s after its last frame.
+ *       Reading the file shows the last stall seen.
+ *
+ * The module does nothing until one of the files is accessed. It never writes
+ * to the driver, apart from that explicit reset request, and writes to the
+ * hardware in one case only: reading the PPE cache takes commands, which are
+ * sent once per stall, after RX has stopped.
  *
  * The driver's struct offsets come from layout.h, generated for each OpenWrt
  * release by tools/gen-layout.sh from that release's kernel-debug vmlinux.
@@ -44,6 +54,7 @@
 #include <linux/sched.h>
 #include <linux/delay.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
@@ -56,11 +67,17 @@
 
 #define MTK_RESETTING_BIT	1	/* enum { MTK_HW_INIT, MTK_RESETTING } */
 #define RX_DMA_DONE		BIT(31)	/* rxd2 */
+#define RX_DMA_EN		BIT(2)	/* pdma.glo_cfg */
+#define PSE_PORT0_MASK		0x1ff	/* pse_oq_sta: pages for the CPU */
+
+#define STALL_PERIOD		msecs_to_jiffies(100)
+#define STALL_SAMPLES		5	/* unchanged samples before acting */
 
 /* Fixed NETSYS v2 hardware registers (not in the driver's register map). */
 #define FE_INT_STATUS		0x0008
 #define FE_INT_ENABLE		0x000c
 #define FE_INT_STATUS2		0x0028
+#define FE_CDM1_HDR		0x0200	/* header of the current frame, 2 words */
 #define FE_CDM1_FSM		0x0220
 #define FE_CDM2_FSM		0x0224
 #define FE_GDM1_FSM		0x0228
@@ -91,6 +108,13 @@ static u32 rd(u32 off)
 {
 	return readl(fe_base + off);
 }
+
+static void wr(u32 off, u32 val)
+{
+	writel(val, fe_base + off);
+}
+
+#include "stall.h"
 
 static u32 rm(const struct fe *fe, u32 field)
 {
@@ -465,6 +489,205 @@ static int state_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(state);
 
+/* The last stall, kept until the next one. */
+static struct {
+	bool armed;
+	bool now;		/* stalled at the last sample */
+	unsigned int count, same;
+	unsigned long at;	/* jiffies of the snapshot */
+	struct stall_sample last, seen;
+	const char *why;	/* no snapshot: the layout check that failed */
+	struct ppe_snap ppe[2];
+} stall;
+static DEFINE_MUTEX(stall_lock);
+
+static void stall_sample(const struct fe *fe, struct stall_sample *v)
+{
+	v->oq = rd(rm(fe, RM_PSE_OQ_STA)) & PSE_PORT0_MASK;
+	v->fsm = rd(FE_CDM1_FSM) >> 16;
+	v->hdr[0] = rd(FE_CDM1_HDR);
+	v->hdr[1] = rd(FE_CDM1_HDR + 4);
+	v->crx = rd(rm(fe, RM_PDMA_PCRX_PTR));
+	v->drx = rd(rm(fe, RM_PDMA_PCRX_PTR) + 4);
+	v->dma_on = rd(rm(fe, RM_PDMA_GLO_CFG)) & RX_DMA_EN;
+}
+
+/* The frame may have gone through either PPE: look in both. */
+static void stall_snapshot(const struct fe *fe, u32 hash)
+{
+	const void *soc = FLD(const void *, fe->eth, ETH_SOC);
+	u32 base, entries;
+	void *ppe, *table;
+	int i;
+
+	memset(stall.ppe, 0, sizeof(stall.ppe));
+	stall.why = "layout check failed: PPE entry size";
+	if (FLD(u16, soc, SOC_FOE_ENTRY_SIZE) != FOE_WORDS * 4)
+		return;
+	stall.why = NULL;
+	for (i = 0; i < ARRAY_SIZE(stall.ppe); i++) {
+		base = rm(fe, RM_PPE_BASE) + i * PPE_STRIDE;
+		ppe = FLD(void *, fe->eth, ETH_PPE + i * 8);
+		if (!ppe || !virt_addr_valid(ppe) ||
+		    FLD(void *, ppe, PPE_ETH) != fe->eth ||
+		    FLD(void __iomem *, ppe, PPE_BASE) !=
+		    FLD(void __iomem *, fe->eth, ETH_BASE) + base ||
+		    lower_32_bits(FLD(dma_addr_t, ppe, PPE_FOE_PHYS)) !=
+		    rd(base + PPE_TB_BASE))
+			continue;
+		table = FLD(void *, ppe, PPE_FOE_TABLE);
+		if (!table)
+			continue;
+		entries = 1024 << (rd(base + PPE_TB_CFG) & PPE_TB_CFG_ENTRY_NUM);
+		stall.ppe[i].valid = true;
+		ppe_snapshot(&stall.ppe[i], base, hash < entries && hash != FOE_NONE ?
+			     (const u32 *)table + hash * FOE_WORDS : NULL, hash);
+	}
+}
+
+static void stall_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(stall_work, stall_work_fn);
+
+static void stall_work_fn(struct work_struct *work)
+{
+	struct stall_sample v = {};
+	const char *why;
+	struct fe fe;
+
+	mutex_lock(&stall_lock);
+	if (!stall.armed)
+		goto unlock;
+	if (find_eth(&fe, &why)) {
+		if (!test_bit(MTK_RESETTING_BIT,
+			      (unsigned long *)((u8 *)fe.eth + ETH_STATE)))
+			stall_sample(&fe, &v);
+		if (stall_same(&stall.last, &v))
+			stall.same++;
+		else
+			stall.same = 0;
+		stall.last = v;
+		stall.now = stall.same >= STALL_SAMPLES;
+		if (stall.same == STALL_SAMPLES) {
+			stall_snapshot(&fe, v.hdr[0] & 0x3fff);
+			stall.seen = v;
+			stall.at = jiffies;
+			stall.count++;
+			pr_warn("mtk_fe_dump: RX stalled, PPE entry saved\n");
+		}
+		put_fe(&fe);
+	}
+	schedule_delayed_work(&stall_work, STALL_PERIOD);
+unlock:
+	mutex_unlock(&stall_lock);
+}
+
+static void show_entry(struct seq_file *s, const char *name, const u32 *e)
+{
+	static const char * const states[] = { "INVALID", "UNBIND", "BIND", "FIN" };
+	u32 ib2 = e[foe_ib2(e[0])];
+
+	seq_printf(s, "  %-7s ib1=%08x (%s, type %u) ib2=%08x (port %u, multicast %u) dest MAC multicast=%u\n",
+		   name, e[0], states[(e[0] >> 28) & 3], foe_type(e[0]), ib2,
+		   (ib2 >> 9) & 0xf, (ib2 >> 13) & 1, (e[foe_dmac(e[0])] >> 24) & 1);
+}
+
+/* Which words differ, not what they hold: some are IP and MAC addresses. */
+static void show_diff(struct seq_file *s, const char *what, const u32 *a, const u32 *b)
+{
+	int i, n = 0;
+
+	seq_printf(s, "  %s:", what);
+	for (i = 0; i < FOE_WORDS; i++)
+		if (a[i] != b[i]) {
+			seq_printf(s, " word %d (%u bits)", i, hweight32(a[i] ^ b[i]));
+			n++;
+		}
+	seq_puts(s, n ? "\n" : " identical\n");
+}
+
+static int stall_show(struct seq_file *s, void *unused)
+{
+	static const char * const lines[] = { "INVALID", "VALID", "DIRTY", "LOCK" };
+	const struct ppe_snap *p;
+	u32 a, b;
+	int i;
+
+	mutex_lock(&stall_lock);
+	seq_printf(s, "mtk_fe_dump stall, jiffies=%lu\n", jiffies);
+	seq_printf(s, "armed=%d stalled=%d count=%u\n", stall.armed, stall.now, stall.count);
+	if (!stall.count)
+		goto out;
+	a = stall.seen.hdr[0];
+	b = stall.seen.hdr[1];
+	seq_printf(s, "last stall: saved at jiffies=%lu, %u ms ago\n", stall.at,
+		   jiffies_to_msecs(jiffies - stall.at));
+	seq_printf(s, "cdm1: oq=%u fsm=%#x crx=%u drx=%u frame=%08x %08x: entry=%#x reason=%#x sport=%u fport=%u\n",
+		   stall.seen.oq, stall.seen.fsm, stall.seen.crx, stall.seen.drx,
+		   a, b, a & 0x3fff, (a >> 14) & 0x1f, (a >> 19) & 0xf, (b >> 7) & 0xf);
+	if (stall.why)
+		seq_printf(s, "%s\n", stall.why);
+	for (i = 0; i < ARRAY_SIZE(stall.ppe); i++) {
+		p = &stall.ppe[i];
+		if (!p->valid) {
+			seq_printf(s, "ppe%d: table not found\n", i);
+			continue;
+		}
+		seq_printf(s, "ppe%d: cache_ctl=%08x cache_dbg=%08x line 0: %s entry=%#x%s\n",
+			   i, p->ctl, p->dbg, lines[(p->line0 >> 16) & 3],
+			   p->line0 & 0xffff, p->timeout ? " TIMEOUT" : "");
+		if (!p->in_range) {
+			seq_puts(s, "  the frame has no entry in this table\n");
+			continue;
+		}
+		show_entry(s, "memory", p->ram);
+		show_diff(s, "memory, before and after the cache was read", p->ram, p->ram2);
+		if (!p->hit) {
+			seq_puts(s, "  not in the cache\n");
+			continue;
+		}
+		seq_printf(s, "  cache line %u: %s%s\n", p->line, lines[(p->tag >> 16) & 3],
+			   p->moved ? ", CHANGED while it was read" : "");
+		show_entry(s, "cache", p->cache);
+		show_diff(s, "cache against memory", p->cache, p->ram);
+	}
+out:
+	mutex_unlock(&stall_lock);
+	return 0;
+}
+
+static int stall_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, stall_show, inode->i_private);
+}
+
+static ssize_t stall_write(struct file *file, const char __user *buf,
+			   size_t count, loff_t *ppos)
+{
+	char c;
+
+	if (count < 1 || get_user(c, buf))
+		return -EFAULT;
+	if (c != '0' && c != '1')
+		return -EINVAL;
+	mutex_lock(&stall_lock);
+	stall.armed = c == '1';
+	stall.now = false;
+	stall.same = 0;
+	if (stall.armed)
+		schedule_delayed_work(&stall_work, STALL_PERIOD);
+	mutex_unlock(&stall_lock);
+	return count;
+}
+
+static const struct file_operations stall_fops = {
+	.owner	 = THIS_MODULE,
+	.open	 = stall_open,
+	.read	 = seq_read,
+	.write	 = stall_write,
+	.llseek	 = seq_lseek,
+	.release = single_release,
+};
+
 static ssize_t reset_write(struct file *file, const char __user *buf,
 			   size_t count, loff_t *ppos)
 {
@@ -533,12 +756,18 @@ static int __init mtk_fe_dump_init(void)
 	debugfs_create_file("regs", 0400, dbg_dir, NULL, &regs_fops);
 	debugfs_create_file("state", 0400, dbg_dir, NULL, &state_fops);
 	debugfs_create_file("reset", 0200, dbg_dir, NULL, &reset_fops);
+	debugfs_create_file("stall", 0600, dbg_dir, NULL, &stall_fops);
 	return 0;
 }
 
 static void __exit mtk_fe_dump_exit(void)
 {
 	debugfs_remove(dbg_dir);
+	/* No more writers: the work can't be armed again. */
+	mutex_lock(&stall_lock);
+	stall.armed = false;
+	mutex_unlock(&stall_lock);
+	cancel_delayed_work_sync(&stall_work);
 	iounmap(fe_base);
 	put_device(fe_dev);
 }
