@@ -632,17 +632,31 @@ static int stall_show(struct seq_file *s, void *unused)
 			seq_printf(s, "ppe%d: table not found\n", i);
 			continue;
 		}
-		seq_printf(s, "ppe%d: cache_ctl=%08x cache_dbg=%08x line 0: %s entry=%#x%s\n",
-			   i, p->ctl, p->dbg, lines[(p->line0 >> 16) & 3],
-			   p->line0 & 0xffff, p->timeout ? " TIMEOUT" : "");
+		seq_printf(s, "ppe%d: cache_ctl=%08x cache_dbg=%08x line 0: ",
+			   i, p->ctl, p->dbg);
+		if (p->line0_read)
+			seq_printf(s, "%s entry=%#x", lines[(p->line0 >> 16) & 3],
+				   p->line0 & 0xffff);
+		else
+			seq_puts(s, "not read");
+		seq_puts(s, p->timeout ? " TIMEOUT\n" : "\n");
 		if (!p->in_range) {
 			seq_puts(s, "  the frame has no entry in this table\n");
 			continue;
 		}
 		show_entry(s, "memory", p->ram);
 		show_diff(s, "memory, before and after the cache was read", p->ram, p->ram2);
+		if (!p->searched) {
+			seq_puts(s, "  cache not searched: the command timed out\n");
+			continue;
+		}
 		if (!p->hit) {
 			seq_puts(s, "  not in the cache\n");
+			continue;
+		}
+		if (!p->read) {
+			seq_printf(s, "  in cache line %u, content not read: the command timed out\n",
+				   p->line);
 			continue;
 		}
 		seq_printf(s, "  cache line %u: %s%s\n", p->line, lines[(p->tag >> 16) & 3],
