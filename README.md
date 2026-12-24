@@ -80,7 +80,7 @@ cat /sys/kernel/debug/ppe0/entries > "$1/ppe0.txt"
 
 ## Compatibility
 
-- **OpenWrt releases** 24.10.0 to 24.10.8 and 25.12.0 to 25.12.6, target mediatek/filogic. The [release](../../releases/latest) lists them. The kernel refuses a module built for another release (vermagic).
+- **OpenWrt releases** 24.10.0 to 24.10.8 and 25.12.0 to 25.12.7, target mediatek/filogic. The [release](../../releases/latest) lists them. The kernel refuses a module built for another release (vermagic).
 - **Chips** MT7981 and MT7986. The module refuses to load on anything else.
 - Tested on a GL.iNet GL-MT6000 (MT7986) running 25.12.5. On that router, with no hang, a reset brought the LAN back in about 1 s and the PPPoE WAN in about 8 s, with no kernel warning.
 

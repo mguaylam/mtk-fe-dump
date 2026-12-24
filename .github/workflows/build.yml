@@ -50,6 +50,7 @@ jobs:
           - 25.12.4
           - 25.12.5
           - 25.12.6
+          - 25.12.7
     env:
       OPENWRT: ${{ matrix.openwrt }}
     steps:
