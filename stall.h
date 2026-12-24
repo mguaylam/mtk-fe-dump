@@ -5,14 +5,15 @@
  * provides rd(), wr(), udelay() and READ_ONCE().
  *
  * Register layout: mtk_ppe_regs.h in Linux. Cache read commands:
- * hnat_search_cache_line() and __hnat_dump_cache_entry() in MediaTek's
- * mtk_hnat driver (github.com/mediatek/mtk-openwrt-feeds).
+ * hnat_dump_cache_entry() and what it calls in MediaTek's mtk_hnat driver
+ * (github.com/mediatek/mtk-openwrt-feeds).
  */
 
 /* Offsets from a PPE's base (reg_map->ppe_base + index * 0x400). */
 #define PPE_STRIDE		0x400
 #define PPE_TB_CFG		0x21c
 #define PPE_TB_CFG_ENTRY_NUM	0x7		/* 1024 << n entries */
+#define PPE_TB_CFG_SCAN_MODE	(0x3 << 16)
 #define PPE_TB_BASE		0x220
 #define PPE_CACHE_CTL		0x320
 #define PPE_CACHE_CTL_EN	BIT(0)
@@ -45,7 +46,10 @@ struct ppe_snap {
 	bool valid;		/* the driver's table was found and checked */
 	bool in_range;		/* the entry exists in this table */
 	bool timeout;		/* a cache command didn't complete */
+	bool searched;		/* the search completed: "hit" means something */
 	bool hit;		/* the cache holds the entry */
+	bool read;		/* "tag" and "cache" were read */
+	bool line0_read;	/* "line0" was read */
 	bool moved;		/* the line changed while it was being read */
 	u32 ctl, dbg;
 	u32 line, tag;		/* tag word: state 17:16, entry 15:0 */
@@ -95,10 +99,16 @@ static bool ppe_cache_word(u32 base, u32 ctl, u32 line, u32 off, u32 *val)
 	return true;
 }
 
-/* Copy entry @hash from memory (@entry, NULL if out of range) and the cache. */
+/*
+ * Copy entry @hash from memory (@entry, NULL if out of range) and the cache.
+ * As in MediaTek's driver, the table scan and the cache are off meanwhile:
+ * with the cache on, searches completed but reads timed out, in both hangs
+ * captured that way (MT7986).
+ */
 static void ppe_snapshot(struct ppe_snap *p, u32 base, const u32 *entry, u32 hash)
 {
-	u32 srh, tag2;
+	u32 tb_cfg = rd(base + PPE_TB_CFG);
+	u32 ctl, srh, tag2;
 	int i;
 
 	p->ctl = rd(base + PPE_CACHE_CTL);
@@ -108,35 +118,43 @@ static void ppe_snapshot(struct ppe_snap *p, u32 base, const u32 *entry, u32 has
 	for (i = 0; entry && i < FOE_WORDS; i++)
 		p->ram[i] = READ_ONCE(entry[i]);
 
+	wr(base + PPE_TB_CFG, tb_cfg & ~PPE_TB_CFG_SCAN_MODE);
+	ctl = p->ctl & ~(PPE_CACHE_CTL_EN | PPE_CACHE_CTL_REQ | PPE_CACHE_CTL_CLEAR);
+	wr(base + PPE_CACHE_CTL, ctl);
+
 	if (entry) {
 		wr(base + PPE_CACHE_TAG_SRH, hash);
-		if (!ppe_cache_cmd(base, p->ctl, PPE_CACHE_CMD_SEARCH))
+		if (!ppe_cache_cmd(base, ctl, PPE_CACHE_CMD_SEARCH))
 			goto timeout;
 		srh = rd(base + PPE_CACHE_TAG_SRH);
+		p->searched = true;
 		p->hit = srh & PPE_CACHE_TAG_SRH_HIT;
 		p->line = (srh >> 16) & 0x7f;
 	}
 	if (p->hit) {
-		if (!ppe_cache_word(base, p->ctl, p->line, PPE_CACHE_RW_TAG, &p->tag))
+		if (!ppe_cache_word(base, ctl, p->line, PPE_CACHE_RW_TAG, &p->tag))
 			goto timeout;
 		for (i = 0; i < FOE_WORDS; i++)
-			if (!ppe_cache_word(base, p->ctl, p->line, i, &p->cache[i]))
+			if (!ppe_cache_word(base, ctl, p->line, i, &p->cache[i]))
 				goto timeout;
-		if (!ppe_cache_word(base, p->ctl, p->line, PPE_CACHE_RW_TAG, &tag2))
+		if (!ppe_cache_word(base, ctl, p->line, PPE_CACHE_RW_TAG, &tag2))
 			goto timeout;
 		p->moved = tag2 != p->tag || (p->tag & 0xffff) != hash;
+		p->read = true;
 	}
 	/*
 	 * Last, so that RDATA, which "regs" dumps, is left holding a tag and
 	 * not a piece of the entry's addresses.
 	 */
-	if (!ppe_cache_word(base, p->ctl, 0, PPE_CACHE_RW_TAG, &p->line0))
+	if (!ppe_cache_word(base, ctl, 0, PPE_CACHE_RW_TAG, &p->line0))
 		goto timeout;
+	p->line0_read = true;
 	goto out;
 timeout:
 	p->timeout = true;
 out:
 	wr(base + PPE_CACHE_CTL, p->ctl & ~(PPE_CACHE_CTL_REQ | PPE_CACHE_CTL_CLEAR));
+	wr(base + PPE_TB_CFG, tb_cfg);
 	for (i = 0; entry && i < FOE_WORDS; i++)
 		p->ram2[i] = READ_ONCE(entry[i]);
 }

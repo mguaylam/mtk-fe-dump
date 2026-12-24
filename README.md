@@ -103,7 +103,7 @@ In `/sys/kernel/debug/mtk_fe_dump/`:
 | `reset` | `echo 1 > reset` queues the driver's own FE reset (`mtk_pending_work`). This is what the driver's DMA hang monitor does when it detects a hang. |
 | `stall` | `echo 1 > stall` arms the early snapshot (the watcher does it), `echo 0` disarms it. Reading it shows the last stall and the PPE entry saved then. |
 
-The module does nothing until one of the files is accessed. Apart from `reset`, it never writes to the driver, and it writes to the hardware in one case only: reading the PPE cache takes commands, which `stall` sends once per stall, after RX has stopped. While RX works, it only reads.
+The module does nothing until one of the files is accessed. Apart from `reset`, it never writes to the driver, and it writes to the hardware in one case only: reading the PPE cache takes commands, with the cache and the table scan turned off for that moment, as MediaTek's driver does. `stall` does this once per stall, after RX has stopped, then turns both back on. While RX works, it only reads.
 
 ## Reading the result
 
@@ -135,6 +135,8 @@ The first hang captured on the issue stopped on a frame that the PPE had marked 
 | `multicast 0` | identical | not conclusive: the line may have been reloaded since, or the fault is elsewhere |
 
 Word 0 (`ib1`) holds a timestamp and the state, which the hardware updates, so a difference there alone means nothing. `line 0` should read `LOCK` in MediaTek's own driver, which reserves that line; Linux doesn't lock it.
+
+`TIMEOUT` means that the cache didn't answer a command. What couldn't be read is then marked `not read`. **Up to v0.5.0, zeros were shown instead**: in a file from that version, if `TIMEOUT` appears, ignore the `line 0`, `cache line`, `cache` and `cache against memory` parts. The `memory` lines are valid.
 
 A count of 0 means that RX never stopped in the way the module looks for, or that the watcher wasn't running.
 

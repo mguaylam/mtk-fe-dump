@@ -15,7 +15,7 @@ typedef uint32_t u32;
 
 #define BASE 0x2000
 static u32 regs[0x1000], lines[128][32];
-static int clear_seen, stuck_req, udelays;
+static int clear_seen, stuck_req, stuck_read, udelays;
 
 static void udelay(int us) { udelays += us; }
 static u32 rd(u32 off) { return regs[off / 4]; }
@@ -30,6 +30,10 @@ static void wr(u32 off, u32 val)
 	if (val & BIT(9))
 		clear_seen++;
 	if (!(val & BIT(8)) || stuck_req)
+		return;
+	/* As seen on the MT7986: reads don't complete with the cache on. */
+	if (((val >> 12) & 3) == 2 &&
+	    (stuck_read || (val & BIT(0)) || (regs[(BASE + 0x21c) / 4] & (3 << 16))))
 		return;
 	switch ((val >> 12) & 3) {
 	case 0:
@@ -80,14 +84,16 @@ int main(void)
 	lines[5][0x1f] = 1 << 16 | 0x2020;
 	lines[0][0x1f] = 3 << 16 | 0x7fff;
 	regs[(BASE + 0x320) / 4] = 0x3;
+	regs[(BASE + 0x21c) / 4] = 0x00114fbc | 2 << 16;
 
 	printf("== entry cached, identical\n");
 	memset(&p, 0, sizeof(p));
 	ppe_snapshot(&p, BASE, entry, 0x2020);
 	CHECK("found on line 5", p.hit && p.line == 5 && !p.moved && !p.timeout);
-	CHECK("same content", !memcmp(p.cache, p.ram, sizeof(entry)));
-	CHECK("line 0 locked", p.line0 == (3 << 16 | 0x7fff));
-	CHECK("control register restored", rd(BASE + 0x320) == 0x3);
+	CHECK("same content", p.read && !memcmp(p.cache, p.ram, sizeof(entry)));
+	CHECK("line 0 locked", p.line0_read && p.line0 == (3 << 16 | 0x7fff));
+	CHECK("cache back on", rd(BASE + 0x320) == 0x3);
+	CHECK("table scan back on", rd(BASE + 0x21c) == (0x00114fbc | 2 << 16));
 	CHECK("no address left in RDATA", rd(BASE + 0x330) == p.line0);
 
 	printf("== multicast bit set in the cache only\n");
@@ -103,7 +109,7 @@ int main(void)
 	printf("== not in the cache / no entry\n");
 	memset(&p, 0, sizeof(p));
 	ppe_snapshot(&p, BASE, entry, 0x2021);
-	CHECK("miss", !p.hit && p.in_range && !p.timeout);
+	CHECK("miss", p.searched && !p.hit && p.in_range && !p.timeout);
 	memset(&p, 0, sizeof(p));
 	ppe_snapshot(&p, BASE, NULL, FOE_NONE);
 	CHECK("out of range", !p.hit && !p.in_range && p.line0);
@@ -115,11 +121,21 @@ int main(void)
 	ppe_snapshot(&p, BASE, entry, 0x2020);
 	CHECK("CLEAR never written back", !clear_seen && !(rd(BASE + 0x320) & BIT(9)));
 
+	printf("== search works, reads time out\n");
+	stuck_read = 1; udelays = 0;
+	memset(&p, 0, sizeof(p));
+	ppe_snapshot(&p, BASE, entry, 0x2020);
+	CHECK("nothing reported as read", p.searched && p.hit && p.timeout &&
+	      !p.read && !p.line0_read);
+	CHECK("registers restored", rd(BASE + 0x320) == 0x3 &&
+	      rd(BASE + 0x21c) == (0x00114fbc | 2 << 16));
+	stuck_read = 0;
+
 	printf("== cache not answering\n");
 	stuck_req = 1; udelays = 0;
 	memset(&p, 0, sizeof(p));
 	ppe_snapshot(&p, BASE, entry, 0x2020);
-	CHECK("gives up after 1 ms", p.timeout && udelays <= 1000);
+	CHECK("gives up after 1 ms", p.timeout && !p.searched && udelays <= 1000);
 
 	printf("\n%s\n", ko ? "FAILED" : "all passed");
 	return ko != 0;
